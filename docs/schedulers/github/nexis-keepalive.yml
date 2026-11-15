@@ -84,6 +84,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the weekly check reads the last heartbeat commit's date from history
 
       - name: Weekly heartbeat commit
         env:
