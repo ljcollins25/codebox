@@ -182,6 +182,8 @@ public static class Helpers
         public const string block_prefix = $"{tagPrefix}block_prefix";
         public const string size = $"{tagPrefix}size";
         public const string dirty_time = $"{tagPrefix}dirty_time";
+        public const string keepalive_due = $"{tagPrefix}keepalive_due";
+        public const string keepalive_time = $"{tagPrefix}keepalive_time";
         public const string dir_metadata = "hdi_isfolder";
         public const string mtime_metadata = "mtime";
     }

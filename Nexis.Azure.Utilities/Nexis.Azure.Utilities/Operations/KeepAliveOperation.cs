@@ -1,0 +1,259 @@
+﻿using System.Collections.Concurrent;
+using System.CommandLine;
+using System.CommandLine.IO;
+using Azure;
+using Azure.Storage.Blobs;
+using Azure.Storage.Blobs.Models;
+using Azure.Storage.Blobs.Specialized;
+
+namespace Nexis.Azure.Utilities;
+
+/// <summary>A ghost as found by Find Blobs by Tags: its name and all of its tags.</summary>
+public record GhostInfo(string Name, IReadOnlyDictionary<string, string> Tags);
+
+/// <summary>The blob operations the keep-alive pass needs. Real: <see cref="AzureGhostStore"/>; tests use a fake.</summary>
+public interface IGhostStore
+{
+    /// <summary>All blobs tagged ghostd_state=ghost (one Find Blobs by Tags call per 5000 results).</summary>
+    Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token);
+
+    /// <summary>One Put Block of a tiny block with the given id. Does not change committed content.</summary>
+    Task PutBlockAsync(string blobName, string blockId, CancellationToken token);
+
+    /// <summary>Set Tags (replaces all tags) if the blob is still the same ghost. False when that condition no longer holds.</summary>
+    Task<bool> SetTagsAsync(GhostInfo ghost, IDictionary<string, string> tags, CancellationToken token);
+}
+
+public sealed class AzureGhostStore(BlobContainerClient Container, string? Prefix, TransactionCounter Tx) : IGhostStore
+{
+    public async Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
+    {
+        var result = new List<GhostInfo>();
+        var query = $"\"{Strings.state}\" = 'ghost'";
+        await foreach (var page in Container.FindBlobsByTagsAsync(query, token).AsPages().WithCancellation(token))
+        {
+            Tx.Count("FindBlobsByTags");
+            foreach (var item in page.Values)
+            {
+                if (Prefix == null || item.BlobName.StartsWith(Prefix, StringComparison.Ordinal))
+                {
+                    result.Add(new GhostInfo(item.BlobName, new Dictionary<string, string>(item.Tags)));
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public async Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
+    {
+        Tx.Count("PutBlock");
+        await Container.GetBlockBlobClient(blobName).StageBlockAsync(blockId, new MemoryStream([(byte)'k']), cancellationToken: token);
+    }
+
+    public async Task<bool> SetTagsAsync(GhostInfo ghost, IDictionary<string, string> tags, CancellationToken token)
+    {
+        // Only write if the blob is still the same ghost (not hydrated or re-ghosted meanwhile)
+        var condition = $"\"{Strings.state}\" = 'ghost' AND \"{Strings.block_prefix}\" = '{ghost.Tags.GetValueOrDefault(Strings.block_prefix, "")}'";
+        try
+        {
+            Tx.Count("SetTags");
+            await Container.GetBlockBlobClient(ghost.Name).SetTagsAsync(tags, new BlobRequestConditions { TagConditions = condition }, token);
+            return true;
+        }
+        catch (RequestFailedException e) when (e.Status is 404 or 412)
+        {
+            return false;
+        }
+    }
+}
+
+public static class KeepAlive
+{
+    public const string LockBlobName = "nexis/locks/keepalive.lock";
+
+    /// <summary>Azure collects uncommitted blocks 7 days after the last Put Block; a pass must fail loudly before that.</summary>
+    public static readonly TimeSpan MaxAge = TimeSpan.FromDays(6);
+
+    private const string BlockIdStem = "ka+keepalive";
+
+    /// <summary>
+    /// The fixed keep-alive block id for a blob whose Nexis blocks start with <paramref name="blockPrefix"/>: same length as
+    /// those ids (prefix + 5 digits), and never starting with the prefix, so hydration does not commit it.
+    /// </summary>
+    public static string BlockId(string blockPrefix)
+    {
+        var length = blockPrefix.Length + 5;
+        if (blockPrefix.Length == 0 || length % 4 != 0)
+        {
+            throw new InvalidOperationException($"Unsupported block prefix '{blockPrefix}': cannot derive a safe keep-alive block id");
+        }
+
+        var id = (BlockIdStem + new string('0', length)).Substring(0, length);
+        if (id.StartsWith(blockPrefix, StringComparison.Ordinal))
+        {
+            id = "zz" + id.Substring(2);
+        }
+
+        return id;
+    }
+}
+
+public class KeepAliveOperation(IConsole Console, CancellationToken token) : DriveOperationBase(Console, token)
+{
+    public TimeSpan KeepAliveInterval = ParseTimeSpan("5d");
+
+    public int BatchSize = 50;
+
+    public int Parallelism = 8;
+
+    public bool DryRun;
+
+    public string Runner = Environment.MachineName;
+
+    public TimeSpan? OnlyIfStale;
+
+    public Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
+
+    public TimeSpan RenewEvery = PassLease.DefaultRenewEvery;
+
+    public async Task<int> RunAsync()
+    {
+        var container = GetTargetContainerAndPrefix(out var prefix);
+        var tx = new TransactionCounter();
+        var ghosts = new AzureGhostStore(container, prefix, tx);
+        var locks = new AzureLockStore(container.GetBlockBlobClient(KeepAlive.LockBlobName), tx);
+        try
+        {
+            return await RunAsync(ghosts, locks);
+        }
+        finally
+        {
+            Console.WriteLine($"transactions: {tx}");
+        }
+    }
+
+    /// <summary>The pass with its stores supplied (tests pass fakes).</summary>
+    public Task<int> RunAsync(IGhostStore ghostStore, ILockStore lockStore)
+    {
+        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, RenewEvery = RenewEvery, Clock = Clock };
+        return PassRunner.RunAsync(lockStore, options, "keepalive", Console.WriteLine,
+            (lease, ct) => WorkAsync(ghostStore, lease, ct), token);
+    }
+
+    private async Task<PassResult> WorkAsync(IGhostStore store, PassLease lease, CancellationToken ct)
+    {
+        var now = Clock().UtcDateTime;
+        var ghosts = await store.FindGhostsAsync(ct);
+
+        // lastKeepAlive per ghost: the keep-alive tag, else the old refresh time (its last Put Block); unknown counts as too old
+        var last = new ConcurrentDictionary<string, DateTime?>();
+        var due = new List<GhostInfo>();
+        int notDue = 0, legacy = 0;
+        foreach (var g in ghosts)
+        {
+            last[g.Name] = TryTime(g.Tags, Strings.keepalive_time) ?? TryTime(g.Tags, Strings.last_refresh_time);
+            var dueAt = TryTime(g.Tags, Strings.keepalive_due);
+            if (dueAt == null)
+            {
+                legacy++;
+                due.Add(g);
+            }
+            else if (dueAt < now)
+            {
+                due.Add(g);
+            }
+            else
+            {
+                notDue++;
+            }
+        }
+
+        due = due.OrderBy(g => TryTime(g.Tags, Strings.keepalive_due) ?? DateTime.MinValue).ThenBy(g => g.Name, StringComparer.Ordinal).ToList();
+
+        int kept = 0, failed = 0, skipped = 0;
+        bool stopped = false;
+        var nextDue = now + KeepAliveInterval;
+        for (int i = 0; i < due.Count && !stopped; i += BatchSize)
+        {
+            // Authoritative lease check before each batch of writes
+            if (!await lease.EnsureHeldAsync(ct))
+            {
+                stopped = true;
+                break;
+            }
+
+            var batch = due.Skip(i).Take(BatchSize);
+            await Parallel.ForEachAsync(batch, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Parallelism), CancellationToken = ct }, async (g, ct2) =>
+            {
+                if (!lease.IsHeld)
+                {
+                    stopped = true;
+                    return;
+                }
+
+                try
+                {
+                    if (DryRun)
+                    {
+                        Console.WriteLine($"keepalive: dry run {g.Name}");
+                        return;
+                    }
+
+                    var blockId = KeepAlive.BlockId(g.Tags.GetValueOrDefault(Strings.block_prefix, ""));
+                    await store.PutBlockAsync(g.Name, blockId, ct2);
+
+                    var tags = new Dictionary<string, string>(g.Tags)
+                    {
+                        [Strings.keepalive_time] = now.ToString("o"),
+                        [Strings.keepalive_due] = nextDue.ToString("o"),
+                    };
+                    if (await store.SetTagsAsync(g, tags, ct2))
+                    {
+                        last[g.Name] = now;
+                        Interlocked.Increment(ref kept);
+                    }
+                    else
+                    {
+                        // The block was still put, so the blob's clock was reset; tags stay for the next pass to retry
+                        last[g.Name] = now;
+                        Interlocked.Increment(ref skipped);
+                        Console.WriteLine($"keepalive: {g.Name} changed during the pass; tags left alone");
+                    }
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    Interlocked.Increment(ref failed);
+                    Console.WriteLine($"keepalive: FAILED {g.Name}: {e.Message}");
+                }
+            });
+        }
+
+        // Summary across ALL ghosts
+        var lasts = last.Values.ToList();
+        var oldest = lasts.Any(l => l == null) ? null : lasts.Min();
+        var stale = lasts.Count(l => l == null || now - l.Value > KeepAlive.MaxAge);
+        var oldestText = lasts.Count == 0 ? "none" : oldest?.ToString("o") ?? "unknown";
+        var ageText = oldest == null ? "unknown" : (now - oldest.Value).TotalDays.ToString("0.00") + "d";
+        Console.WriteLine(
+            $"SUMMARY keepalive: ghosts={ghosts.Count} due={due.Count} kept_alive={kept} not_due={notDue} legacy_tagged={legacy} " +
+            $"skipped={skipped} failed={failed} stale_over_6d={stale} oldest_last_keepalive={oldestText} oldest_age={ageText}" +
+            (stopped ? " STOPPED_LEASE_LOST" : "") + (DryRun ? " DRY_RUN" : ""));
+
+        var counts = new Dictionary<string, string>
+        {
+            ["ghosts"] = ghosts.Count.ToString(),
+            ["kept_alive"] = kept.ToString(),
+            ["failed"] = failed.ToString(),
+            ["stale"] = stale.ToString(),
+            ["oldest_keepalive"] = oldestText,
+        };
+        var exit = stopped ? 2 : (stale > 0 || failed > 0) ? 1 : 0;
+        if (DryRun && exit == 0) exit = 0;
+        return new PassResult(exit, counts);
+    }
+
+    private static DateTime? TryTime(IReadOnlyDictionary<string, string> tags, string key) =>
+        tags.TryGetValue(key, out var v) && DateTime.TryParse(v, null, System.Globalization.DateTimeStyles.RoundtripKind, out var t)
+            ? t.ToUniversalTime() : null;
+}

@@ -25,6 +25,7 @@ namespace Nexis.Azure.Utilities;
 
 public class DehydrateOperation(IConsole Console, CancellationToken token) : DriveOperationBase(Console, token)
 {
+    // Deprecated and ignored
     public int RefreshBatches = 5;
 
     public long? MinDehydrationSize;
@@ -38,9 +39,19 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     // Set to zero to delete ephemeral snapshots immediately
     public TimeSpan EphemeralSnapshotDeleteDelay = ParseTimeSpan("5m");
 
-    // Set to zero to refresh everything
-    // Set to large value to refresh nothing
-    public TimeSpan RefreshInterval = ParseTimeSpan("5d");
+    // Ghosts are kept alive by the separate keep-alive pass (KeepAliveOperation); the ghost pass only sets the first due time.
+    public TimeSpan KeepAliveInterval = ParseTimeSpan("5d");
+
+    // Deprecated: accepted so that existing unit files keep working, no longer used (refresh became the keep-alive pass)
+    public TimeSpan? RefreshInterval;
+
+    public string Runner = Environment.MachineName;
+
+    public TimeSpan? OnlyIfStale;
+
+    public const string LockBlobName = "nexis/locks/ghost.lock";
+
+    public Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
 
     // Set to zero to force staging of active blobs
     public required DateTimeOffset Expiry = ParsePastDateTimeOffset("1h");
@@ -58,6 +69,21 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     public async Task<int> RunAsync()
     {
+        var container = GetTargetContainerAndPrefix(out _);
+        var tx = new TransactionCounter();
+        var locks = new AzureLockStore(container.GetBlockBlobClient(LockBlobName), tx);
+        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = Clock };
+        if (RefreshInterval != null)
+        {
+            Console.WriteLine("dehydrate: --refresh-interval is deprecated and ignored; keep-alive is the separate 'keepalive' command");
+        }
+
+        return await PassRunner.RunAsync(locks, options, "ghost", Console.WriteLine, (lease, ct) => RunPassAsync(lease), token);
+    }
+
+    private async Task<PassResult> RunPassAsync(PassLease lease)
+    {
+        int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0;
         var stats = new Stats();
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
 
@@ -75,12 +101,10 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         targetFiles ??= new Dictionary<BlobRelativePath, BlobDataEntry>();
 
         var targetBlobs = await targetBlobContainer.GetBlobsAsync(BlobTraits.Metadata | BlobTraits.Tags, prefix: prefix, cancellationToken: token)
+            .Where(b => !b.Name.StartsWith("nexis/locks/", StringComparison.Ordinal))
             .OrderBy(b => b.Name).ToListAsync();
         var snapshotPolicy = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
-        var maxRefreshes = (targetBlobs.Count + (RefreshBatches - 1)) / RefreshBatches;
-
-        var refreshExpiry = (DateTimeOffset.UtcNow - RefreshInterval).ToTimeStamp();
 
         using var progress = Helpers.ReportProgressAsync(TimeSpan.FromSeconds(5), () =>
         {
@@ -105,6 +129,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
             string operation = "";
             BlobState state = GetBlobState(blob);
+            if (state == BlobState.transitioning) Interlocked.Increment(ref transitioningSeen);
             var logPrefix = $"[{state.ToString().PadRight(15, ' ')}] {GetName(path)}";
             try
             {
@@ -152,17 +177,17 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     operation = "recently active";
                     return;
                 }
-                else if (state == BlobState.ghost
-                    && Out.Var<Timestamp?>(out var lastRefreshTime, (readTags!.ValueOrDefault(Strings.last_refresh_time) ?? Timestamp.Zero)) > refreshExpiry)
+                else if (state == BlobState.ghost)
                 {
-                    if ((blob.Metadata()!.ValueOrDefault(Strings.dirty_time) ?? Timestamp.Zero) > lastRefreshTime)
+                    Timestamp lastGhostTime = readTags.ValueOrDefault(Strings.last_refresh_time) ?? Timestamp.Zero;
+                    if ((blob.Metadata()!.ValueOrDefault(Strings.dirty_time) ?? Timestamp.Zero) > lastGhostTime)
                     {
-                        // The rclone FS marked the file dirty (i.e. has some leftover uncommitted blocks), need to refresh
+                        // The rclone FS marked the file dirty (i.e. has some leftover uncommitted blocks): re-ghost it
                     }
                     else if (!requireHydrated)
                     {
-                        // File is ghosted and sufficiently recently refreshed
-                        operation = "up to date";
+                        // Ghost: kept alive by the keep-alive pass, nothing to do here
+                        operation = "ghost (kept alive by keepalive pass)";
                         return;
                     }
                 }
@@ -196,6 +221,12 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 {
                     operation = "dry run";
                     return;
+                }
+
+                // Before writing: make sure the lock is still ours
+                if (!lease.IsHeld || !await lease.EnsureHeldAsync(token))
+                {
+                    throw new InvalidOperationException("lease lost; not writing");
                 }
 
                 // Create snapshot
@@ -251,6 +282,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     if (requireHydrated)
                     {
                         operation = "hydrating file";
+                        Interlocked.Increment(ref hydrated);
                         return;
                     }
                 }
@@ -260,6 +292,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 {
                     var snapshot = await blobClient.CreateSnapshotAsync(conditions: conditions, cancellationToken: token);
                     snapshotId = snapshot.Value.Snapshot;
+                    Interlocked.Increment(ref snapshotsCreated);
                     isEmphemeralSnapshot = true;
                 }
 
@@ -309,7 +342,10 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 tags = RemoveCustomKeys(readTags, BlobState.ghost)
                     .SetItem(Strings.block_prefix, operationTimestamp.ToBlockIdPrefix())
                     .SetItem(Strings.size, snapshotLength.ToString())
-                    .SetItem(Strings.last_refresh_time, Timestamp.Now);
+                    .SetItem(Strings.last_refresh_time, Timestamp.Now)
+                    // Staging the blocks was the blob's last Put Block: the keep-alive clock starts now
+                    .SetItem(Strings.keepalive_time, Timestamp.Now)
+                    .SetItem(Strings.keepalive_due, (Timestamp)(Clock().UtcDateTime + KeepAliveInterval));
 
                 // Blocks are left uncommitted intentionally so that blob is materialized on demand
 
@@ -319,6 +355,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     //IfMatch = commitResponse.Value.ETag
                     TagConditions = tagCondition
                 }, cancellationToken: token);
+                Interlocked.Increment(ref ghosted);
 
                 if (isEmphemeralSnapshot)
                 {
@@ -334,6 +371,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     }
                     catch (Exception exception)
                     {
+                        Interlocked.Increment(ref snapshotsCreated); // leftover snapshot: make sure cleanup runs
                         Console.WriteLine($"{logPrefix}: Failed to delete snapshot {operation}:\n{exception.Message}");
                     }
                 }
@@ -341,6 +379,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             catch (Exception exception)
             {
                 ex = exception;
+                Interlocked.Increment(ref failures);
             }
             finally
             {
@@ -349,12 +388,21 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             }
         });
 
-        if (!DryRun)
+        // The only snapshots this pass creates are the short-lived staging snapshots of files being ghosted (deleted right
+        // away). The full listing with snapshots/versions is only worth its cost when this run made some or saw a stuck transition.
+        if (!DryRun && (snapshotsCreated > 0 || transitioningSeen > 0))
         {
             await DeleteOldSnapshotsAsync(targetBlobContainer, prefix, snapshotPolicy);
         }
 
-        return 0;
+        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures}");
+        return new PassResult(failures > 0 ? 1 : 0, new Dictionary<string, string>
+        {
+            ["blobs"] = stats.BlobCount.ToString(),
+            ["ghosted"] = ghosted.ToString(),
+            ["hydrated"] = hydrated.ToString(),
+            ["failed"] = failures.ToString(),
+        });
     }
 
     /// <summary>

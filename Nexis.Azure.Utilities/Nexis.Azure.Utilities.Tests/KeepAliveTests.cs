@@ -1,0 +1,277 @@
+﻿using System.CommandLine.IO;
+using Azure;
+using FluentAssertions;
+
+namespace Nexis.Azure.Utilities.Tests;
+
+public class KeepAliveTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 11, 14, 12, 0, 0, TimeSpan.Zero);
+    private const string Prefix = "gd+20261101+120000+";
+
+    private sealed class FakeGhostStore(params GhostInfo[] ghosts) : IGhostStore
+    {
+        public List<GhostInfo> Ghosts = [.. ghosts];
+        public List<(string Name, string Id)> Puts = [];
+        public List<(string Name, Dictionary<string, string> Tags)> TagWrites = [];
+        public int Finds;
+
+        public Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
+        {
+            Finds++;
+            return Task.FromResult<IReadOnlyList<GhostInfo>>(Ghosts);
+        }
+
+        public Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
+        {
+            lock (Puts) Puts.Add((blobName, blockId));
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> SetTagsAsync(GhostInfo ghost, IDictionary<string, string> tags, CancellationToken token)
+        {
+            lock (TagWrites) TagWrites.Add((ghost.Name, new Dictionary<string, string>(tags)));
+            return Task.FromResult(true);
+        }
+
+        public int Writes => Puts.Count + TagWrites.Count;
+    }
+
+    private sealed class FakeLockStore : ILockStore
+    {
+        public bool HeldByOther;
+        public Dictionary<string, string> Metadata = [];
+        public int FailRenewFromCall = int.MaxValue;
+        public int Reads, Acquires, Renews, Releases;
+        public Dictionary<string, string>? Written;
+
+        public Task<LockState> ReadAsync(CancellationToken token)
+        {
+            Reads++;
+            return Task.FromResult(new LockState(true, Metadata));
+        }
+
+        public Task<string?> AcquireAsync(CancellationToken token)
+        {
+            Acquires++;
+            return Task.FromResult<string?>(HeldByOther ? null : "lease-1");
+        }
+
+        public Task RenewAsync(string leaseId, CancellationToken token)
+        {
+            if (Interlocked.Increment(ref Renews) >= FailRenewFromCall)
+            {
+                throw new RequestFailedException(409, "lease lost", "LeaseIdMismatchWithLeaseOperation", null);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task WriteMetadataAsync(string leaseId, IDictionary<string, string> metadata, CancellationToken token)
+        {
+            Written = new Dictionary<string, string>(metadata);
+            return Task.CompletedTask;
+        }
+
+        public Task ReleaseAsync(string leaseId, CancellationToken token)
+        {
+            Releases++;
+            return Task.CompletedTask;
+        }
+    }
+
+    private static GhostInfo Ghost(string name, TimeSpan? dueIn, TimeSpan? lastAgo, string prefix = Prefix)
+    {
+        var tags = new Dictionary<string, string>
+        {
+            ["ghostd_state"] = "ghost",
+            ["ghostd_block_prefix"] = prefix,
+            ["ghostd_size"] = "20",
+        };
+        if (dueIn != null) tags["ghostd_keepalive_due"] = (Now + dueIn.Value).UtcDateTime.ToString("o");
+        if (lastAgo != null) tags["ghostd_keepalive_time"] = (Now - lastAgo.Value).UtcDateTime.ToString("o");
+        return new GhostInfo(name, tags);
+    }
+
+    private static (KeepAliveOperation Op, TestConsole Console) Make(Action<KeepAliveOperation>? configure = null)
+    {
+        var console = new TestConsole();
+        var op = new KeepAliveOperation(console, CancellationToken.None)
+        {
+            Uri = new Uri("https://example.invalid/container"),
+            Clock = () => Now,
+            Runner = "test-runner",
+            RenewEvery = TimeSpan.FromHours(1),
+        };
+        configure?.Invoke(op);
+        return (op, console);
+    }
+
+    [Fact]
+    public async Task Due_ghost_gets_one_put_block_and_one_set_tags()
+    {
+        var ghost = Ghost("a/file1.bin", TimeSpan.FromHours(-1), TimeSpan.FromDays(5));
+        var store = new FakeGhostStore(ghost);
+        var locks = new FakeLockStore();
+        var (op, _) = Make();
+
+        var exit = await op.RunAsync(store, locks);
+
+        exit.Should().Be(0);
+        store.Puts.Should().HaveCount(1);
+        store.TagWrites.Should().HaveCount(1);
+        var id = store.Puts[0].Id;
+        id.Length.Should().Be(Timestamp.Now.ToBlockId(0).Length);
+        id.Length.Should().Be(Prefix.Length + 5);
+        id.StartsWith(Prefix, StringComparison.Ordinal).Should().BeFalse();
+        var tags = store.TagWrites[0].Tags;
+        tags["ghostd_keepalive_due"].Should().Be((Now + TimeSpan.FromDays(5)).UtcDateTime.ToString("o"));
+        tags["ghostd_keepalive_time"].Should().Be(Now.UtcDateTime.ToString("o"));
+        tags["ghostd_block_prefix"].Should().Be(Prefix);
+        locks.Written.Should().NotBeNull();
+        locks.Written!["runner"].Should().Be("test-runner");
+        locks.Written["last_success"].Should().Be(Now.UtcDateTime.ToString("o"));
+        locks.Written["kept_alive"].Should().Be("1");
+        locks.Releases.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Not_due_ghosts_are_not_touched()
+    {
+        var store = new FakeGhostStore(
+            Ghost("a", TimeSpan.FromDays(2), TimeSpan.FromDays(3)),
+            Ghost("b", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)),
+            Ghost("c", TimeSpan.FromDays(4), TimeSpan.FromDays(1)));
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Puts.Select(p => p.Name).Should().Equal("b");
+        store.TagWrites.Select(p => p.Name).Should().Equal("b");
+    }
+
+    [Fact]
+    public async Task Ghost_without_due_tag_is_treated_as_due_and_tagged()
+    {
+        var legacy = new GhostInfo("old.bin", new Dictionary<string, string>
+        {
+            ["ghostd_state"] = "ghost",
+            ["ghostd_block_prefix"] = Prefix,
+            ["ghostd_refresh_time"] = (Now - TimeSpan.FromDays(2)).UtcDateTime.ToString("o"),
+        });
+        var store = new FakeGhostStore(legacy);
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Puts.Should().HaveCount(1);
+        store.TagWrites.Should().HaveCount(1);
+        store.TagWrites[0].Tags.Should().ContainKey("ghostd_keepalive_due").And.ContainKey("ghostd_keepalive_time");
+        console.Out.ToString().Should().Contain("legacy_tagged=1");
+    }
+
+    [Fact]
+    public async Task Lease_held_by_another_runner_exits_zero_without_writes()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        var locks = new FakeLockStore { HeldByOther = true };
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, locks)).Should().Be(0);
+
+        store.Writes.Should().Be(0);
+        store.Finds.Should().Be(0);
+        locks.Written.Should().BeNull();
+        console.Out.ToString().Should().Contain("held by another runner");
+    }
+
+    [Fact]
+    public async Task Lease_lost_mid_run_stops_before_the_next_batch()
+    {
+        var ghosts = Enumerable.Range(0, 5).Select(i => Ghost($"g{i}", TimeSpan.FromHours(-1), TimeSpan.FromDays(5))).ToArray();
+        var store = new FakeGhostStore(ghosts);
+        var locks = new FakeLockStore { FailRenewFromCall = 2 }; // batch 1 check ok, batch 2 check fails
+        var (op, console) = Make(o => { o.BatchSize = 2; o.Parallelism = 1; });
+
+        var exit = await op.RunAsync(store, locks);
+
+        exit.Should().Be(2);
+        store.Puts.Should().HaveCount(2);
+        store.TagWrites.Should().HaveCount(2);
+        locks.Written.Should().BeNull("no last_success when the lease was lost");
+        console.Out.ToString().Should().Contain("STOPPED_LEASE_LOST");
+    }
+
+    [Fact]
+    public async Task Only_if_stale_skips_when_last_success_is_recent()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        var locks = new FakeLockStore();
+        locks.Metadata["last_success"] = (Now - TimeSpan.FromHours(1)).UtcDateTime.ToString("o");
+        locks.Metadata["runner"] = "vps";
+        var (op, console) = Make(o => o.OnlyIfStale = TimeSpan.FromHours(30));
+
+        (await op.RunAsync(store, locks)).Should().Be(0);
+
+        locks.Acquires.Should().Be(0);
+        store.Finds.Should().Be(0);
+        store.Writes.Should().Be(0);
+        console.Out.ToString().Should().Contain("skipping");
+    }
+
+    [Fact]
+    public async Task Only_if_stale_runs_when_last_success_is_old()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        var locks = new FakeLockStore();
+        locks.Metadata["last_success"] = (Now - TimeSpan.FromHours(31)).UtcDateTime.ToString("o");
+        var (op, _) = Make(o => o.OnlyIfStale = TimeSpan.FromHours(30));
+
+        (await op.RunAsync(store, locks)).Should().Be(0);
+
+        store.Puts.Should().HaveCount(1);
+        locks.Written!["last_success"].Should().Be(Now.UtcDateTime.ToString("o"));
+    }
+
+    [Fact]
+    public async Task Summary_exit_code_is_non_zero_when_a_ghost_is_older_than_six_days()
+    {
+        // Not due (so never touched) but last keep-alive 6.5 days ago: must fail loudly
+        var store = new FakeGhostStore(
+            Ghost("fresh", TimeSpan.FromDays(4), TimeSpan.FromDays(1)),
+            Ghost("old", TimeSpan.FromDays(1), TimeSpan.FromDays(6.5)));
+        var locks = new FakeLockStore();
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, locks)).Should().Be(1);
+
+        store.Writes.Should().Be(0);
+        locks.Written.Should().BeNull("a failed pass must not record last_success");
+        var text = console.Out.ToString()!;
+        text.Should().Contain("SUMMARY keepalive").And.Contain("stale_over_6d=1").And.Contain("oldest_age=6.50d");
+    }
+
+    [Fact]
+    public async Task Summary_exit_code_is_zero_just_under_six_days()
+    {
+        var store = new FakeGhostStore(Ghost("edge", TimeSpan.FromDays(1), TimeSpan.FromDays(5.9)));
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+    }
+
+    [Fact]
+    public void Block_id_has_the_length_of_nexis_ids_and_never_matches_the_prefix()
+    {
+        var ts = new Timestamp(Now.UtcDateTime);
+        var prefix = ts.ToBlockIdPrefix();
+        var id = KeepAlive.BlockId(prefix);
+
+        id.Length.Should().Be(ts.ToBlockId(0).Length);
+        id.StartsWith(prefix, StringComparison.Ordinal).Should().BeFalse();
+        id.Should().Be(KeepAlive.BlockId(prefix), "the id is fixed");
+        Convert.FromBase64String(id).Should().NotBeEmpty("it must be valid base64 for the service");
+        var act = () => KeepAlive.BlockId("");
+        act.Should().Throw<InvalidOperationException>();
+    }
+}

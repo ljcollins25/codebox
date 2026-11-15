@@ -215,13 +215,38 @@ public class Program
 
                     m.ParsedOption(c => ref c.EphemeralSnapshotDeleteDelay, ParseTimeSpan, v => m.Option(c => ref v.Text, name: "stage-delete-delay",
                         description: "Time to wait before deleting staging snapshots", defaultValue: "5m"));
-                    m.ParsedOption(c => ref c.RefreshInterval, ParseTimeSpan, v => m.Option(c => ref v.Text, name: "refresh-interval",
-                        description: "Refresh interval", defaultValue: "5d"));
+                    m.ParsedOption(c => ref c.RefreshInterval, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "refresh-interval",
+                        description: "Deprecated, ignored (refresh is now the keepalive command)", isHidden: true));
+                    m.ParsedOption(c => ref c.KeepAliveInterval, ParseTimeSpan, v => m.Option(c => ref v.Text, name: "keepalive-interval",
+                        description: "Interval after which a new ghost is first due for keep-alive", defaultValue: "5d"));
+                    m.Option(c => ref c.Runner, name: "runner", description: "Name of this scheduler/runner, recorded on the lock blob", defaultValue: Environment.MachineName);
+                    m.ParsedOption(c => ref c.OnlyIfStale, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "only-if-stale",
+                        description: "Skip when the last successful ghost pass is newer than this (e.g. 2h)"));
                     //m.Option(c => ref c.Force, name: "force", description: "Force ghosting files which are up to date.", defaultValue: false);
                     m.Option(c => ref c.RefreshBatches, name: "refresh-batches",
                         description: "Number of refresh batches", defaultValue: 5);
                     m.Option(c => ref c.MinDehydrationSize, name: "min-dehydrate-size",
                         description: "Minimum size of files which are dehydrated");
+                    return result;
+                },
+                r => r.RunAsync()),
+
+            CliModel.Bind<KeepAliveOperation>(
+                new Command("keepalive", "Keep ghosts alive: one tiny Put Block per due ghost (Azure collects uncommitted blocks 7 days after the last Put Block)."),
+                m =>
+                {
+                    var result = new KeepAliveOperation(m.Console, cts.Token)
+                    {
+                        Uri = m.Option(c => ref c.Uri, name: "uri", description: "Container sas uri", required: true, aliases: ["container-uri"]),
+                    };
+
+                    m.ParsedOption(c => ref c.KeepAliveInterval, ParseTimeSpan, v => m.Option(c => ref v.Text, name: "keepalive-interval",
+                        description: "Interval between keep-alives of a ghost", defaultValue: "5d"));
+                    m.Option(c => ref c.Runner, name: "runner", description: "Name of this scheduler/runner, recorded on the lock blob", defaultValue: Environment.MachineName);
+                    m.ParsedOption(c => ref c.OnlyIfStale, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "only-if-stale",
+                        description: "Skip when the last successful keep-alive pass is newer than this (e.g. 30h)"));
+                    m.Option(c => ref c.BatchSize, name: "batch-size", description: "Ghosts per batch; the lease is verified before each batch", defaultValue: 50);
+                    m.Option(c => ref c.DryRun, name: "dry-run", description: "Only report what would be kept alive", defaultValue: false);
                     return result;
                 },
                 r => r.RunAsync()),

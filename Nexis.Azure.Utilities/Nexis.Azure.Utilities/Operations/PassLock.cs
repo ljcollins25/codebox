@@ -1,0 +1,297 @@
+﻿using System.Collections.Concurrent;
+using System.Diagnostics;
+using Azure;
+using Azure.Storage.Blobs.Models;
+using Azure.Storage.Blobs.Specialized;
+
+namespace Nexis.Azure.Utilities;
+
+/// <summary>State of a pass lock blob: whether it exists and its metadata (last_success, runner, counts).</summary>
+public record LockState(bool Exists, IReadOnlyDictionary<string, string> Metadata);
+
+/// <summary>The blob operations a pass needs on its lock blob. Real: <see cref="AzureLockStore"/>; tests use a fake.</summary>
+public interface ILockStore
+{
+    Task<LockState> ReadAsync(CancellationToken token);
+
+    /// <summary>Takes a 60 s lease (creating the lock blob if missing). Returns null when someone else holds it.</summary>
+    Task<string?> AcquireAsync(CancellationToken token);
+
+    Task RenewAsync(string leaseId, CancellationToken token);
+
+    Task WriteMetadataAsync(string leaseId, IDictionary<string, string> metadata, CancellationToken token);
+
+    Task ReleaseAsync(string leaseId, CancellationToken token);
+}
+
+/// <summary>Counts storage transactions (one per HTTP call to the service) by kind.</summary>
+public sealed class TransactionCounter
+{
+    private readonly ConcurrentDictionary<string, int> counts = new();
+
+    public void Count(string kind) => counts.AddOrUpdate(kind, 1, (_, v) => v + 1);
+
+    public int Total => counts.Values.Sum();
+
+    public int Get(string kind) => counts.GetValueOrDefault(kind);
+
+    public override string ToString() =>
+        $"total={Total} " + string.Join(" ", counts.OrderBy(c => c.Key).Select(c => $"{c.Key}={c.Value}"));
+}
+
+public sealed class AzureLockStore(BlobClientHolder holder) : ILockStore
+{
+    public AzureLockStore(BlockBlobClient blob, TransactionCounter tx) : this(new BlobClientHolder(blob, tx)) { }
+
+    private BlockBlobClient Blob => holder.Blob;
+    private TransactionCounter Tx => holder.Tx;
+    private BlobLeaseClient? lease;
+
+    public async Task<LockState> ReadAsync(CancellationToken token)
+    {
+        try
+        {
+            Tx.Count("GetProperties");
+            var p = await Blob.GetPropertiesAsync(cancellationToken: token);
+            return new LockState(true, new Dictionary<string, string>(p.Value.Metadata, StringComparer.OrdinalIgnoreCase));
+        }
+        catch (RequestFailedException e) when (e.Status == 404)
+        {
+            return new LockState(false, new Dictionary<string, string>());
+        }
+    }
+
+    public async Task<string?> AcquireAsync(CancellationToken token)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                lease = new BlobLeaseClient(Blob);
+                Tx.Count("AcquireLease");
+                var r = await lease.AcquireAsync(PassLease.Duration, cancellationToken: token);
+                return r.Value.LeaseId;
+            }
+            catch (RequestFailedException e) when (e.Status == 409 && e.ErrorCode == "LeaseAlreadyPresent")
+            {
+                return null;
+            }
+            catch (RequestFailedException e) when (e.Status == 404 && attempt == 0)
+            {
+                try
+                {
+                    Tx.Count("PutBlob");
+                    await Blob.UploadAsync(new MemoryStream(), new BlobUploadOptions
+                    {
+                        Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }
+                    }, token);
+                }
+                catch (RequestFailedException c) when (c.Status is 409 or 412)
+                {
+                    // someone else created it first
+                }
+            }
+        }
+
+        throw new InvalidOperationException("Could not create or lease the lock blob");
+    }
+
+    public async Task RenewAsync(string leaseId, CancellationToken token)
+    {
+        Tx.Count("RenewLease");
+        await lease!.RenewAsync(cancellationToken: token);
+    }
+
+    public async Task WriteMetadataAsync(string leaseId, IDictionary<string, string> metadata, CancellationToken token)
+    {
+        Tx.Count("SetMetadata");
+        await Blob.SetMetadataAsync(metadata, new BlobRequestConditions { LeaseId = leaseId }, token);
+    }
+
+    public async Task ReleaseAsync(string leaseId, CancellationToken token)
+    {
+        Tx.Count("ReleaseLease");
+        await lease!.ReleaseAsync(cancellationToken: token);
+    }
+}
+
+public sealed record BlobClientHolder(BlockBlobClient Blob, TransactionCounter Tx);
+
+/// <summary>
+/// A held lease: renewed in the background every <c>renewEvery</c>; <see cref="EnsureHeldAsync"/> renews it
+/// right now, which fails when somebody else took it. Writers call it before each batch of writes.
+/// </summary>
+public sealed class PassLease : IAsyncDisposable
+{
+    public static readonly TimeSpan Duration = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan DefaultRenewEvery = TimeSpan.FromSeconds(30);
+
+    private readonly ILockStore store;
+    private readonly CancellationTokenSource cts = new();
+    private readonly Task loop;
+    private long lastRenewTick = Environment.TickCount64;
+    private volatile bool lost;
+
+    public string Id { get; }
+
+    public bool Lost => lost;
+
+    /// <summary>Cheap check (no call): not known lost and the last renewal is recent enough that the lease cannot have expired.</summary>
+    public bool IsHeld => !lost && Environment.TickCount64 - Volatile.Read(ref lastRenewTick) < (Duration - TimeSpan.FromSeconds(5)).TotalMilliseconds;
+
+    public PassLease(ILockStore store, string id, TimeSpan renewEvery)
+    {
+        this.store = store;
+        Id = id;
+        loop = Task.Run(async () =>
+        {
+            try
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    await Task.Delay(renewEvery, cts.Token);
+                    if (!await EnsureHeldAsync(cts.Token)) return;
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    /// <summary>Renews now. Returns false (and stays false) once the lease is lost.</summary>
+    public async Task<bool> EnsureHeldAsync(CancellationToken token)
+    {
+        if (lost) return false;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            try
+            {
+                await store.RenewAsync(Id, token);
+                Volatile.Write(ref lastRenewTick, Environment.TickCount64);
+                return true;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (RequestFailedException e) when (e.Status is 404 or 409 or 412)
+            {
+                break; // definitively lost
+            }
+            catch (Exception) when (attempt < 2 && IsHeld)
+            {
+                // transient failure while the lease is still valid: retry
+            }
+            catch (Exception)
+            {
+                break;
+            }
+        }
+
+        lost = true;
+        return false;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        cts.Cancel();
+        try { await loop; } catch { }
+        cts.Dispose();
+    }
+}
+
+public record PassOptions
+{
+    public string Runner { get; init; } = Environment.MachineName;
+
+    /// <summary>When set, a run is skipped while the lock's last_success is newer than this.</summary>
+    public TimeSpan? OnlyIfStale { get; init; }
+
+    public TimeSpan RenewEvery { get; init; } = PassLease.DefaultRenewEvery;
+
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+}
+
+/// <summary>What a pass did: exit code and the counts to record on the lock blob when it succeeded.</summary>
+public record PassResult(int ExitCode, IDictionary<string, string> Counts);
+
+public static class PassRunner
+{
+    public const string LastSuccess = "last_success";
+    public const string RunnerKey = "runner";
+
+    public static async Task<int> RunAsync(
+        ILockStore lockStore,
+        PassOptions options,
+        string passName,
+        Action<string> log,
+        Func<PassLease, CancellationToken, Task<PassResult>> work,
+        CancellationToken token)
+    {
+        if (options.OnlyIfStale is { } stale && await IsFreshAsync(lockStore, options, stale, passName, log, token))
+        {
+            return 0;
+        }
+
+        var leaseId = await lockStore.AcquireAsync(token);
+        if (leaseId == null)
+        {
+            log($"{passName}: held by another runner; nothing to do");
+            return 0;
+        }
+
+        await using var lease = new PassLease(lockStore, leaseId, options.RenewEvery);
+        try
+        {
+            if (options.OnlyIfStale is { } stale2 && await IsFreshAsync(lockStore, options, stale2, passName, log, token))
+            {
+                return 0;
+            }
+
+            var result = await work(lease, token);
+            if (lease.Lost)
+            {
+                log($"{passName}: lease lost during the run; stopped. Another runner holds the lock now");
+                return result.ExitCode != 0 ? result.ExitCode : 2;
+            }
+
+            if (result.ExitCode != 0)
+            {
+                return result.ExitCode; // no last_success: fallback schedulers will run again
+            }
+
+            if (!await lease.EnsureHeldAsync(token))
+            {
+                log($"{passName}: lease lost before recording success");
+                return 2;
+            }
+
+            var metadata = new Dictionary<string, string>(result.Counts)
+            {
+                [LastSuccess] = options.Clock().UtcDateTime.ToString("o"),
+                [RunnerKey] = options.Runner,
+            };
+            await lockStore.WriteMetadataAsync(leaseId, metadata, token);
+            return 0;
+        }
+        finally
+        {
+            try { await lockStore.ReleaseAsync(leaseId, CancellationToken.None); }
+            catch (Exception) { /* the lease just expires */ }
+        }
+    }
+
+    private static async Task<bool> IsFreshAsync(ILockStore store, PassOptions options, TimeSpan stale, string passName, Action<string> log, CancellationToken token)
+    {
+        var state = await store.ReadAsync(token);
+        if (state.Metadata.TryGetValue(LastSuccess, out var text)
+            && DateTimeOffset.TryParse(text, null, System.Globalization.DateTimeStyles.AssumeUniversal, out var last)
+            && options.Clock() - last < stale)
+        {
+            var by = state.Metadata.GetValueOrDefault(RunnerKey, "?");
+            log($"{passName}: last success {last:o} by {by} is newer than {stale}; skipping");
+            return true;
+        }
+
+        return false;
+    }
+}
