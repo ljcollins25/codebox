@@ -47,11 +47,11 @@ jobs:
 
     - name: Publish project (AzureDevops.Pipeline.Utilities | Windows)
       run: |
-        dotnet publish AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities.csproj -c Release -o publish
+        dotnet publish AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities.csproj -c Release -f net8.0 -o publish
 
     - name: Publish project (AzureDevops.Pipeline.Utilities | Linux)
       run: |
-        dotnet publish AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities.csproj -r linux-x64 -c Release -o publish
+        dotnet publish AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities/AzureDevops.Pipeline.Utilities.csproj -r linux-x64 -c Release -f net8.0 -o publish
 
     - name: Pack project (AzureDevops.Pipeline.Utilities)
       run: |
