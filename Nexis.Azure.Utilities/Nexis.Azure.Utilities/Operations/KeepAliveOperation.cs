@@ -122,7 +122,8 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var container = GetTargetContainerAndPrefix(out var prefix);
         var tx = new TransactionCounter();
         var ghosts = new AzureGhostStore(container, prefix, tx);
-        var locks = new AzureLockStore(container.GetBlockBlobClient(KeepAlive.LockBlobName), tx);
+        // One lock per container; when the URI carries a prefix, the lock lives inside that prefix
+        var locks = new AzureLockStore(container.GetBlockBlobClient(prefix + KeepAlive.LockBlobName), tx);
         try
         {
             return await RunAsync(ghosts, locks);

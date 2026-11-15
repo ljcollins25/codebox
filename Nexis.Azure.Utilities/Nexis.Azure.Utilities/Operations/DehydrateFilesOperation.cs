@@ -69,9 +69,9 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     public async Task<int> RunAsync()
     {
-        var container = GetTargetContainerAndPrefix(out _);
+        var container = GetTargetContainerAndPrefix(out var lockPrefix);
         var tx = new TransactionCounter();
-        var locks = new AzureLockStore(container.GetBlockBlobClient(LockBlobName), tx);
+        var locks = new AzureLockStore(container.GetBlockBlobClient(lockPrefix + LockBlobName), tx);
         var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = Clock };
         if (RefreshInterval != null)
         {
@@ -101,7 +101,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         targetFiles ??= new Dictionary<BlobRelativePath, BlobDataEntry>();
 
         var targetBlobs = await targetBlobContainer.GetBlobsAsync(BlobTraits.Metadata | BlobTraits.Tags, prefix: prefix, cancellationToken: token)
-            .Where(b => !b.Name.StartsWith("nexis/locks/", StringComparison.Ordinal))
+            .Where(b => !b.Name.StartsWith(prefix + "nexis/locks/", StringComparison.Ordinal))
             .OrderBy(b => b.Name).ToListAsync();
         var snapshotPolicy = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
