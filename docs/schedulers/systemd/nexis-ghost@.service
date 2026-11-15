@@ -1,0 +1,10 @@
+[Unit]
+Description=Nexis ghost pass (ghost new files) in %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/nexis/%i.env
+ExecStart=/opt/nexis/nexutils dehydrate --uri ${NEXIS_URI} --expiry 20m --min-dehydrate-size 2000000 --keepalive-interval 5d --runner hexad-vps
+TimeoutStartSec=25min

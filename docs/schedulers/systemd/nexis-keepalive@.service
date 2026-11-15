@@ -1,0 +1,12 @@
+# Modeled on nexis-dehydrate@.service (not in this repo). Instance %i = drive name; /etc/nexis/%i.env holds NEXIS_URI=<container SAS url>
+[Unit]
+Description=Nexis keep-alive of ghosts in %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/nexis/%i.env
+ExecStart=/opt/nexis/nexutils keepalive --uri ${NEXIS_URI} --keepalive-interval 5d --runner hexad-vps
+# a non-zero exit (a ghost older than 6 days, or lease lost) leaves the unit failed: alert on it
+TimeoutStartSec=2h

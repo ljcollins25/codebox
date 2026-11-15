@@ -1,0 +1,71 @@
+# Draft: goes in a SEPARATE repo (not codebox: the heartbeat commits would land in codebox history).
+# Fallback 2: every 3 hours; only works when the primary (VPS) and fallback 1 (ADO) are not keeping up.
+name: nexis-keepalive
+on:
+  schedule:
+    - cron: "23 */3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # heartbeat commit
+
+concurrency:
+  group: nexis-keepalive
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Fail visibly when a secret is missing
+        env:
+          JPE: ${{ secrets.MEDIA_JPE_SAS_URL }}
+          WUS2: ${{ secrets.MEDIA_WUS2_SAS_URL }}
+          WUS: ${{ secrets.MEDIA_WUS_SAS_URL }}
+          REL: ${{ secrets.CODEBOX_RELEASE_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$JPE" ]  || missing="$missing MEDIA_JPE_SAS_URL"
+          [ -n "$WUS2" ] || missing="$missing MEDIA_WUS2_SAS_URL"
+          [ -n "$WUS" ]  || missing="$missing MEDIA_WUS_SAS_URL"
+          [ -n "$REL" ]  || missing="$missing CODEBOX_RELEASE_TOKEN"
+          if [ -n "$missing" ]; then echo "::error::Missing repo secrets:$missing"; exit 1; fi
+
+      - name: Download released nexutils from codebox
+        env:
+          GH_TOKEN: ${{ secrets.CODEBOX_RELEASE_TOKEN }}
+        run: |
+          # The asset name is an assumption: confirm it against the codebox release.
+          gh release download --repo ref12labs/codebox --pattern 'nexutils-linux-x64' --dir "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/nexutils-linux-x64"
+
+      - name: Ghost pass and keep-alive (only if stale)
+        env:
+          MEDIA_JPE_SAS_URL: ${{ secrets.MEDIA_JPE_SAS_URL }}
+          MEDIA_WUS2_SAS_URL: ${{ secrets.MEDIA_WUS2_SAS_URL }}
+          MEDIA_WUS_SAS_URL: ${{ secrets.MEDIA_WUS_SAS_URL }}
+        run: |
+          N="$RUNNER_TEMP/nexutils-linux-x64"
+          rc=0
+          for uri in "$MEDIA_JPE_SAS_URL" "$MEDIA_WUS2_SAS_URL" "$MEDIA_WUS_SAS_URL"; do
+            "$N" dehydrate --uri "$uri" --expiry 20m --min-dehydrate-size 2000000 --keepalive-interval 5d --runner github-actions --only-if-stale 6h || rc=1
+            "$N" keepalive --uri "$uri" --keepalive-interval 5d --runner github-actions --only-if-stale 48h || rc=1
+          done
+          exit $rc
+
+      - name: Heartbeat (keeps scheduled workflows enabled)
+        if: always()
+        run: |
+          # GitHub disables scheduled workflows in public repos after 60 days without repo activity.
+          # Push an empty commit to a heartbeat branch when the last one is older than 20 days.
+          git clone --quiet --depth 1 --branch heartbeat "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" hb 2>/dev/null || {
+            git clone --quiet --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" hb
+            git -C hb checkout --quiet --orphan heartbeat
+          }
+          cd hb
+          last=$(git log -1 --format=%ct heartbeat 2>/dev/null || echo 0)
+          if [ $(( $(date +%s) - last )) -gt $(( 20*86400 )) ]; then
+            git -c user.name=nexis-keepalive -c user.email=nexis-keepalive@users.noreply.github.com commit --allow-empty -m "heartbeat $(date -u +%F)"
+            git push origin heartbeat
+          fi

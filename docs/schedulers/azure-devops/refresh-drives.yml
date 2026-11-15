@@ -1,0 +1,41 @@
+# Draft for ci/refresh-drives.yml in ref12/PublicIngestion (pipeline 80). Fallback 1: hourly, skips while the VPS is healthy.
+# The nexutils download step is a placeholder: keep whatever the existing pipeline uses to get nexutils.
+schedules:
+- cron: "17 * * * *"
+  displayName: hourly fallback
+  branches:
+    include: [main]
+  always: true
+
+trigger: none
+
+variables:
+- group: nexis-sas   # NEXIS_SAS_JPE, NEXIS_SAS_WUS2, NEXIS_SAS_WUS (secret container SAS urls with rwdlt+f permissions)
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+- bash: |
+    set -euo pipefail
+    mkdir -p "$(Agent.TempDirectory)/nexutils"
+    gh release download --repo ref12labs/codebox --pattern 'nexutils-linux-x64' --dir "$(Agent.TempDirectory)/nexutils"
+    chmod +x "$(Agent.TempDirectory)/nexutils/nexutils-linux-x64"
+  displayName: Get nexutils (release binary)
+  env:
+    GH_TOKEN: $(CODEBOX_RELEASE_TOKEN)
+
+- bash: |
+    set -uo pipefail
+    N="$(Agent.TempDirectory)/nexutils/nexutils-linux-x64"
+    rc=0
+    for uri in "$NEXIS_SAS_JPE" "$NEXIS_SAS_WUS2" "$NEXIS_SAS_WUS"; do
+      "$N" dehydrate --uri "$uri" --expiry 20m --min-dehydrate-size 2000000 --keepalive-interval 5d --runner ado-refresh-drives --only-if-stale 2h || rc=1
+      "$N" keepalive --uri "$uri" --keepalive-interval 5d --runner ado-refresh-drives --only-if-stale 30h || rc=1
+    done
+    exit $rc
+  displayName: Ghost pass and keep-alive (only if stale)
+  env:
+    NEXIS_SAS_JPE: $(NEXIS_SAS_JPE)
+    NEXIS_SAS_WUS2: $(NEXIS_SAS_WUS2)
+    NEXIS_SAS_WUS: $(NEXIS_SAS_WUS)
