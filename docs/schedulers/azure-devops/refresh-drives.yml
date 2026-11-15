@@ -1,3 +1,8 @@
+# Can this schedule lapse? Per Microsoft's scheduled-triggers docs (checked 2026-11-15) there is no inactivity rule that disables it.
+# It stops only when (1) always is false and nothing changed, (2) the pipeline is disabled or paused (a disabled pipeline does not pick up YAML
+# schedule changes), (3) a schedule set in the pipeline's UI overrides the YAML one, or (4) the branch is not in 'branches.include'.
+# Guards: always: true (below); and the cross-check: every run, even one that skips, records last_run_ado_refresh_drives on the lock blobs and
+# the keep-alive summary of the other runners warns when it has been silent for 3 days. Also check once: pipeline 80 > Triggers shows no UI schedule.
 # Draft for ci/refresh-drives.yml in ref12/PublicIngestion (pipeline 80). Fallback 1: hourly, skips while the VPS is healthy.
 # The nexutils download step is a placeholder: keep whatever the existing pipeline uses to get nexutils.
 schedules:
@@ -5,7 +10,8 @@ schedules:
   displayName: hourly fallback
   branches:
     include: [main]
-  always: true
+  always: true   # REQUIRED: with the default (false) a run is skipped when there were no source changes since the last scheduled run,
+                 # so an unchanged repo would silently stop running this fallback.
 
 trigger: none
 
@@ -31,7 +37,7 @@ steps:
     rc=0
     for uri in "$NEXIS_SAS_JPE" "$NEXIS_SAS_WUS2" "$NEXIS_SAS_WUS"; do
       "$N" dehydrate --uri "$uri" --expiry 20m --min-dehydrate-size 2000000 --keepalive-interval 5d --runner ado-refresh-drives --only-if-stale 2h || rc=1
-      "$N" keepalive --uri "$uri" --keepalive-interval 5d --runner ado-refresh-drives --only-if-stale 30h || rc=1
+      "$N" keepalive --uri "$uri" --keepalive-interval 5d --runner ado-refresh-drives --expected-runners hexad-vps github-actions --only-if-stale 30h || rc=1
     done
     exit $rc
   displayName: Ghost pass and keep-alive (only if stale)

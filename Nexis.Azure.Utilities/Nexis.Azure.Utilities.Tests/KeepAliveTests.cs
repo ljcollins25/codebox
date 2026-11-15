@@ -213,10 +213,15 @@ public class KeepAliveTests
 
         (await op.RunAsync(store, locks)).Should().Be(0);
 
-        locks.Acquires.Should().Be(0);
         store.Finds.Should().Be(0);
         store.Writes.Should().Be(0);
         console.Out.ToString().Should().Contain("skipping");
+        // a skipped run still records that this runner ran, and leaves last_success alone
+        locks.Written.Should().NotBeNull();
+        locks.Written!["last_run_test_runner"].Should().Be(Now.UtcDateTime.ToString("o"));
+        locks.Written["last_success"].Should().Be(locks.Metadata["last_success"]);
+        locks.Written["runner"].Should().Be("vps");
+        locks.Releases.Should().Be(1);
     }
 
     [Fact]
@@ -246,9 +251,33 @@ public class KeepAliveTests
         (await op.RunAsync(store, locks)).Should().Be(1);
 
         store.Writes.Should().Be(0);
-        locks.Written.Should().BeNull("a failed pass must not record last_success");
+        locks.Written.Should().NotBeNull();
+        locks.Written!.Should().NotContainKey("last_success", "a failed pass must not record last_success");
+        locks.Written.Should().ContainKey("last_run_test_runner", "but the run itself is recorded");
         var text = console.Out.ToString()!;
         text.Should().Contain("SUMMARY keepalive").And.Contain("stale_over_6d=1").And.Contain("oldest_age=6.50d");
+    }
+
+    [Fact]
+    public async Task Run_keeps_other_runners_keys_and_reports_when_each_was_last_seen()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromDays(2), TimeSpan.FromDays(3)));
+        var locks = new FakeLockStore();
+        locks.Metadata["last_run_ado_refresh_drives"] = (Now - TimeSpan.FromHours(5)).UtcDateTime.ToString("o");
+        locks.Metadata["last_run_github_actions"] = (Now - TimeSpan.FromDays(4)).UtcDateTime.ToString("o");
+        var (op, console) = Make(o => o.ExpectedRunners = ["ado-refresh-drives", "github-actions", "never-ran"]);
+
+        (await op.RunAsync(store, locks)).Should().Be(0, "a silent fallback is a warning, not a failure");
+
+        locks.Written!["last_run_ado_refresh_drives"].Should().Be((Now - TimeSpan.FromHours(5)).UtcDateTime.ToString("o"));
+        locks.Written["last_run_github_actions"].Should().Be((Now - TimeSpan.FromDays(4)).UtcDateTime.ToString("o"));
+        locks.Written["last_run_test_runner"].Should().Be(Now.UtcDateTime.ToString("o"));
+        locks.Written["last_success"].Should().Be(Now.UtcDateTime.ToString("o"));
+        var text = console.Out.ToString()!;
+        text.Should().Contain("RUNNERS keepalive").And.Contain("ado_refresh_drives=").And.Contain("5.0h ago");
+        text.Should().Contain("WARN keepalive: runner github_actions last ran").And.Contain("more than 3 days ago");
+        text.Should().Contain("WARN keepalive: runner never_ran has never run");
+        text.Should().NotContain("WARN keepalive: runner ado_refresh_drives");
     }
 
     [Fact]

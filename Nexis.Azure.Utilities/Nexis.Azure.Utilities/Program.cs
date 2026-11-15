@@ -245,6 +245,7 @@ public class Program
                     m.Option(c => ref c.Runner, name: "runner", description: "Name of this scheduler/runner, recorded on the lock blob", defaultValue: Environment.MachineName);
                     m.ParsedOption(c => ref c.OnlyIfStale, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "only-if-stale",
                         description: "Skip when the last successful keep-alive pass is newer than this (e.g. 30h)"));
+                    m.Option(c => ref c.ExpectedRunners, name: "expected-runners", description: "Runner names expected on this lock (warn when one has not run for 3 days)", defaultValue: new string[0]);
                     m.Option(c => ref c.BatchSize, name: "batch-size", description: "Ghosts per batch; the lease is verified before each batch", defaultValue: 50);
                     m.Option(c => ref c.DryRun, name: "dry-run", description: "Only report what would be kept alive", defaultValue: false);
                     return result;

@@ -134,6 +134,9 @@ public sealed class PassLease : IAsyncDisposable
 
     public string Id { get; }
 
+    /// <summary>The lock blob's metadata as read right after the lease was taken (last_success, last_run_&lt;runner&gt;, ...).</summary>
+    public IReadOnlyDictionary<string, string> InitialMetadata { get; set; } = new Dictionary<string, string>();
+
     public bool Lost => lost;
 
     /// <summary>Cheap check (no call): not known lost and the last renewal is recent enough that the lease cannot have expired.</summary>
@@ -218,6 +221,11 @@ public static class PassRunner
 {
     public const string LastSuccess = "last_success";
     public const string RunnerKey = "runner";
+    public const string LastRunPrefix = "last_run_";
+
+    /// <summary>Metadata keys must be identifiers: letters, digits and underscore.</summary>
+    public static string RunnerKeyName(string runner) =>
+        LastRunPrefix + new string(runner.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_').ToArray());
 
     public static async Task<int> RunAsync(
         ILockStore lockStore,
@@ -227,9 +235,15 @@ public static class PassRunner
         Func<PassLease, CancellationToken, Task<PassResult>> work,
         CancellationToken token)
     {
-        if (options.OnlyIfStale is { } stale && await IsFreshAsync(lockStore, options, stale, passName, log, token))
+        if (options.OnlyIfStale is { } stale)
         {
-            return 0;
+            var state0 = await lockStore.ReadAsync(token);
+            if (IsFresh(state0, options, stale, passName, log))
+            {
+                // Skipped, but still record that this runner ran (a silently disabled scheduler must be noticed)
+                await RecordSeenAsync(lockStore, options, passName, log, token);
+                return 0;
+            }
         }
 
         var leaseId = await lockStore.AcquireAsync(token);
@@ -242,8 +256,11 @@ public static class PassRunner
         await using var lease = new PassLease(lockStore, leaseId, options.RenewEvery);
         try
         {
-            if (options.OnlyIfStale is { } stale2 && await IsFreshAsync(lockStore, options, stale2, passName, log, token))
+            var state = await lockStore.ReadAsync(token);
+            lease.InitialMetadata = state.Metadata;
+            if (options.OnlyIfStale is { } stale2 && IsFresh(state, options, stale2, passName, log))
             {
+                await lockStore.WriteMetadataAsync(leaseId, Merge(state.Metadata, options, null), token);
                 return 0;
             }
 
@@ -254,24 +271,15 @@ public static class PassRunner
                 return result.ExitCode != 0 ? result.ExitCode : 2;
             }
 
-            if (result.ExitCode != 0)
-            {
-                return result.ExitCode; // no last_success: fallback schedulers will run again
-            }
-
             if (!await lease.EnsureHeldAsync(token))
             {
-                log($"{passName}: lease lost before recording success");
-                return 2;
+                log($"{passName}: lease lost before recording the run");
+                return result.ExitCode != 0 ? result.ExitCode : 2;
             }
 
-            var metadata = new Dictionary<string, string>(result.Counts)
-            {
-                [LastSuccess] = options.Clock().UtcDateTime.ToString("o"),
-                [RunnerKey] = options.Runner,
-            };
-            await lockStore.WriteMetadataAsync(leaseId, metadata, token);
-            return 0;
+            // last_run_<runner> is recorded for every run; last_success only when it succeeded (no last_success: fallbacks keep trying)
+            await lockStore.WriteMetadataAsync(leaseId, Merge(state.Metadata, options, result.ExitCode == 0 ? result.Counts : null), token);
+            return result.ExitCode;
         }
         finally
         {
@@ -280,9 +288,42 @@ public static class PassRunner
         }
     }
 
-    private static async Task<bool> IsFreshAsync(ILockStore store, PassOptions options, TimeSpan stale, string passName, Action<string> log, CancellationToken token)
+    private static Dictionary<string, string> Merge(IReadOnlyDictionary<string, string> existing, PassOptions options, IDictionary<string, string>? successCounts)
     {
-        var state = await store.ReadAsync(token);
+        var now = options.Clock().UtcDateTime.ToString("o");
+        var md = new Dictionary<string, string>(existing, StringComparer.OrdinalIgnoreCase) { [RunnerKeyName(options.Runner)] = now };
+        if (successCounts != null)
+        {
+            foreach (var kv in successCounts) md[kv.Key] = kv.Value;
+            md[LastSuccess] = now;
+            md[RunnerKey] = options.Runner;
+        }
+
+        return md;
+    }
+
+    /// <summary>For a skipped run: take the lease briefly just to write last_run_&lt;runner&gt;. If somebody holds it, they are running and record themselves.</summary>
+    private static async Task RecordSeenAsync(ILockStore store, PassOptions options, string passName, Action<string> log, CancellationToken token)
+    {
+        var leaseId = await store.AcquireAsync(token);
+        if (leaseId == null) return;
+        try
+        {
+            var state = await store.ReadAsync(token);
+            await store.WriteMetadataAsync(leaseId, Merge(state.Metadata, options, null), token);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log($"{passName}: could not record last run: {e.Message}");
+        }
+        finally
+        {
+            try { await store.ReleaseAsync(leaseId, CancellationToken.None); } catch (Exception) { }
+        }
+    }
+
+    private static bool IsFresh(LockState state, PassOptions options, TimeSpan stale, string passName, Action<string> log)
+    {
         if (state.Metadata.TryGetValue(LastSuccess, out var text)
             && DateTimeOffset.TryParse(text, null, System.Globalization.DateTimeStyles.AssumeUniversal, out var last)
             && options.Clock() - last < stale)

@@ -7,6 +7,6 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/nexis/%i.env
-ExecStart=/opt/nexis/nexutils keepalive --uri ${NEXIS_URI} --keepalive-interval 5d --runner hexad-vps
+ExecStart=/opt/nexis/nexutils keepalive --uri ${NEXIS_URI} --keepalive-interval 5d --runner hexad-vps --expected-runners ado-refresh-drives github-actions
 # a non-zero exit (a ghost older than 6 days, or lease lost) leaves the unit failed: alert on it
 TimeoutStartSec=2h

@@ -113,6 +113,11 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
     public TimeSpan? OnlyIfStale;
 
+    /// <summary>Runners expected to run this pass (e.g. the fallbacks); warned about when never seen or not seen for 3 days.</summary>
+    public string[] ExpectedRunners = [];
+
+    public static readonly TimeSpan RunnerSilentAfter = TimeSpan.FromDays(3);
+
     public Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
 
     public TimeSpan RenewEvery = PassLease.DefaultRenewEvery;
@@ -241,6 +246,8 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
             $"skipped={skipped} failed={failed} stale_over_6d={stale} oldest_last_keepalive={oldestText} oldest_age={ageText}" +
             (stopped ? " STOPPED_LEASE_LOST" : "") + (DryRun ? " DRY_RUN" : ""));
 
+        ReportRunners(lease.InitialMetadata, now);
+
         var counts = new Dictionary<string, string>
         {
             ["ghosts"] = ghosts.Count.ToString(),
@@ -252,6 +259,28 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var exit = stopped ? 2 : (stale > 0 || failed > 0) ? 1 : 0;
         if (DryRun && exit == 0) exit = 0;
         return new PassResult(exit, counts);
+    }
+
+    /// <summary>Cross-check: when each known runner was last seen on this lock; warn for one silent for 3 days (a fallback that was disabled).</summary>
+    private void ReportRunners(IReadOnlyDictionary<string, string> metadata, DateTime now)
+    {
+        var seen = metadata.Where(kv => kv.Key.StartsWith(PassRunner.LastRunPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToDictionary(kv => kv.Key, kv => TryTime(metadata, kv.Key), StringComparer.OrdinalIgnoreCase);
+        foreach (var name in ExpectedRunners) seen.TryAdd(PassRunner.RunnerKeyName(name), null);
+        var self = PassRunner.RunnerKeyName(Runner);
+        seen.Remove(self);
+
+        var parts = seen.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv =>
+            $"{kv.Key.Substring(PassRunner.LastRunPrefix.Length)}={(kv.Value is { } t ? t.ToString("o") + " (" + (now - t).TotalHours.ToString("0.0") + "h ago)" : "never")}");
+        Console.WriteLine($"RUNNERS keepalive: this={Runner} now={now:o}" + (seen.Count > 0 ? "; others: " + string.Join("; ", parts) : "; no other runner seen"));
+        foreach (var kv in seen.OrderBy(k => k.Key, StringComparer.Ordinal))
+        {
+            if (kv.Value is not { } t || now - t > RunnerSilentAfter)
+            {
+                Console.WriteLine($"WARN keepalive: runner {kv.Key.Substring(PassRunner.LastRunPrefix.Length)} " +
+                    (kv.Value is { } t2 ? $"last ran {t2:o}, more than 3 days ago" : "has never run") + ": its scheduler may be disabled");
+            }
+        }
     }
 
     private static DateTime? TryTime(IReadOnlyDictionary<string, string> tags, string key) =>

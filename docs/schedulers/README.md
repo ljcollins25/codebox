@@ -27,6 +27,13 @@ The existing `nexis-dehydrate@` units live in `Q:\src\workspace\medius-vps` and 
 two unit pairs in `systemd/` (same `/etc/nexis/<drive>.env` pattern, see the comments there), then
 `systemctl disable --now nexis-dehydrate@<drive>.timer` and enable the new timers.
 
+## Cross-check: is every scheduler alive?
+Each run, including one that skips on `--only-if-stale`, writes `last_run_<runner>` (runner name with non-alphanumerics as `_`) on the pass's lock blob,
+next to `last_success`, `runner` and counts (a skipped run costs 4 calls: acquire, read, write, release; it does nothing if someone holds the lease).
+The keep-alive summary prints `RUNNERS keepalive: this=… others: name=<time> (<h> ago); …` and `WARN keepalive: runner X last ran …, more than 3 days ago`
+(or "has never run" for a name in `--expected-runners`). It is a warning only: the exit code stays 0, the keep-alive itself is fine.
+Alert on `WARN` lines of the VPS keep-alive unit. Inactivity guards per scheduler: see `github/README.md` and the header of `azure-devops/refresh-drives.yml`.
+
 ## Transactions per pass (N ghosts, M blobs in the container, B GiB per ghost, P = 5000 per list/find page)
 
 | | old | new |
