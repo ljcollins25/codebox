@@ -109,6 +109,11 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
     public bool DryRun;
 
+    /// <summary>Summary-only output for public logs: counts, durations and runner names, never blob names, paths or URLs.</summary>
+    public bool Quiet;
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> errorKinds = new();
+
     public string Runner = Environment.MachineName;
 
     public TimeSpan? OnlyIfStale;
@@ -140,7 +145,26 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
     }
 
     /// <summary>The pass with its stores supplied (tests pass fakes).</summary>
-    public Task<int> RunAsync(IGhostStore ghostStore, ILockStore lockStore)
+    public async Task<int> RunAsync(IGhostStore ghostStore, ILockStore lockStore)
+    {
+        Console = SummaryConsole.Wrap(Console, Quiet);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            return await RunPassAsync(ghostStore, lockStore);
+        }
+        catch (Exception e) when (Quiet && e is not OperationCanceledException)
+        {
+            Console.WriteLine($"ERROR keepalive: {SummaryConsole.ErrorKind(e)}");
+            return 1;
+        }
+        finally
+        {
+            Console.WriteLine($"duration: {watch.Elapsed.TotalSeconds:0.0}s");
+        }
+    }
+
+    private Task<int> RunPassAsync(IGhostStore ghostStore, ILockStore lockStore)
     {
         var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, RenewEvery = RenewEvery, Clock = Clock };
         return PassRunner.RunAsync(lockStore, options, "keepalive", Console.WriteLine,
@@ -230,6 +254,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     Interlocked.Increment(ref failed);
+                    errorKinds.AddOrUpdate(SummaryConsole.ErrorKind(e), 1, (_, v) => v + 1);
                     Console.WriteLine($"keepalive: FAILED {g.Name}: {e.Message}");
                 }
             });
@@ -245,6 +270,11 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
             $"SUMMARY keepalive: ghosts={ghosts.Count} due={due.Count} kept_alive={kept} not_due={notDue} legacy_tagged={legacy} " +
             $"skipped={skipped} failed={failed} stale_over_6d={stale} oldest_last_keepalive={oldestText} oldest_age={ageText}" +
             (stopped ? " STOPPED_LEASE_LOST" : "") + (DryRun ? " DRY_RUN" : ""));
+
+        if (!errorKinds.IsEmpty)
+        {
+            Console.WriteLine("ERRORS keepalive: " + string.Join(" ", errorKinds.OrderBy(e => e.Key).Select(e => $"{e.Key}={e.Value}")));
+        }
 
         ReportRunners(lease.InitialMetadata, now);
 

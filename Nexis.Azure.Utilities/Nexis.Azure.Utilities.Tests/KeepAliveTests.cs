@@ -15,6 +15,7 @@ public class KeepAliveTests
         public List<(string Name, string Id)> Puts = [];
         public List<(string Name, Dictionary<string, string> Tags)> TagWrites = [];
         public int Finds;
+        public Func<string, Exception?>? FailPut;
 
         public Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
         {
@@ -24,6 +25,7 @@ public class KeepAliveTests
 
         public Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
         {
+            if (FailPut?.Invoke(blobName) is { } ex) throw ex;
             lock (Puts) Puts.Add((blobName, blockId));
             return Task.CompletedTask;
         }
@@ -278,6 +280,47 @@ public class KeepAliveTests
         text.Should().Contain("WARN keepalive: runner github_actions last ran").And.Contain("more than 3 days ago");
         text.Should().Contain("WARN keepalive: runner never_ran has never run");
         text.Should().NotContain("WARN keepalive: runner ado_refresh_drives");
+    }
+
+    [Fact]
+    public async Task Quiet_mode_prints_counts_and_never_blob_names_or_urls()
+    {
+        var store = new FakeGhostStore(
+            Ghost("secret-folder/private name.bin", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)),
+            Ghost("secret-folder/boom.bin", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        store.FailPut = n => n.Contains("boom")
+            ? new RequestFailedException(403, "https://acct.blob.core.windows.net/c/secret-folder/boom.bin?sig=TOPSECRET", "AuthorizationFailure", null)
+            : null;
+        var locks = new FakeLockStore();
+        var (op, console) = Make(o => { o.Quiet = true; o.ExpectedRunners = ["ado-refresh-drives"]; });
+
+        var exit = await op.RunAsync(store, locks);
+
+        exit.Should().Be(1);
+        var text = console.Out.ToString()!;
+        text.Should().Contain("SUMMARY keepalive").And.Contain("kept_alive=1").And.Contain("failed=1");
+        text.Should().Contain("ERRORS keepalive: RequestFailedException[403/AuthorizationFailure]=1");
+        text.Should().Contain("duration:").And.Contain("WARN keepalive: runner ado_refresh_drives has never run");
+        foreach (var secret in new[] { "secret-folder", "boom", "private name", ".bin", "https://", "blob.core", "sig=", "TOPSECRET" })
+        {
+            text.Should().NotContain(secret);
+        }
+    }
+
+    [Fact]
+    public void Summary_console_drops_every_line_that_is_not_whitelisted()
+    {
+        var inner = new TestConsole();
+        var quiet = new SummaryConsole(inner);
+
+        quiet.Out.Write("[ghost          ] some/blob.bin: Completed\n");
+        quiet.Out.Write("SUMMARY ghost: blobs=3 ");
+        quiet.Out.Write("ghosted=1\r\n");
+        quiet.Error.Write("Unhandled exception: https://x/y?sig=abc\n");
+        quiet.Out.Write("Stats: Stats { TotalSize = 5 }\n");
+
+        inner.Out.ToString().Should().Be("SUMMARY ghost: blobs=3 ghosted=1" + Environment.NewLine);
+        inner.Error.ToString().Should().BeEmpty();
     }
 
     [Fact]

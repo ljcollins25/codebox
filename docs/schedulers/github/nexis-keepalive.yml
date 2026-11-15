@@ -1,5 +1,7 @@
-# Draft: goes in a SEPARATE repo (not codebox: the heartbeat commits would land in codebox history).
-# Fallback 2: every 3 hours; only works when the primary (VPS) and fallback 1 (ADO) are not keeping up.
+# Draft for refops-analysis/refops (public repo): copy to .github/workflows/nexis-keepalive.yml. NOT for codebox.
+# Fallback 2: every 3 hours; only does work when the primary (VPS) and fallback 1 (ADO) have not.
+# PUBLIC LOGS: every nexutils call uses --quiet, which prints counts, durations and runner names only (no blob names, paths, URLs, SAS).
+# Triggers are schedule and workflow_dispatch only: never pull_request, so forks cannot reach the secrets.
 name: nexis-keepalive
 on:
   schedule:
@@ -7,8 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # weekly heartbeat commit
-  actions: write    # re-enable this workflow if GitHub disabled it
+  contents: read
 
 concurrency:
   group: nexis-keepalive
@@ -16,11 +17,14 @@ concurrency:
 
 jobs:
   run:
+    if: github.repository == 'refops-analysis/refops'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      summary: ${{ steps.work.outputs.summary }}
     steps:
-      - uses: actions/checkout@v4
-
       - name: Fail visibly when a secret is missing
         env:
           JPE: ${{ secrets.MEDIA_JPE_SAS_URL }}
@@ -43,37 +47,58 @@ jobs:
           gh release download --repo ref12labs/codebox --pattern 'nexutils-linux-x64' --dir "$RUNNER_TEMP"
           chmod +x "$RUNNER_TEMP/nexutils-linux-x64"
 
-      - name: Ghost pass and keep-alive (only if stale)
+      - name: Ghost pass and keep-alive (only if stale, summary-only output)
+        id: work
         env:
           MEDIA_JPE_SAS_URL: ${{ secrets.MEDIA_JPE_SAS_URL }}
           MEDIA_WUS2_SAS_URL: ${{ secrets.MEDIA_WUS2_SAS_URL }}
           MEDIA_WUS_SAS_URL: ${{ secrets.MEDIA_WUS_SAS_URL }}
         run: |
+          # no 'set -x': it would echo the URLs
           set -o pipefail
           N="$RUNNER_TEMP/nexutils-linux-x64"
+          out="$RUNNER_TEMP/out.txt"; : > "$out"
           rc=0
-          for uri in "$MEDIA_JPE_SAS_URL" "$MEDIA_WUS2_SAS_URL" "$MEDIA_WUS_SAS_URL"; do
-            "$N" dehydrate --uri "$uri" --expiry 20m --min-dehydrate-size 2000000 --keepalive-interval 5d --runner github-actions --only-if-stale 6h 2>&1 | tee -a "$RUNNER_TEMP/out.txt" || rc=1
-            "$N" keepalive --uri "$uri" --keepalive-interval 5d --runner github-actions --expected-runners hexad-vps ado-refresh-drives --only-if-stale 48h 2>&1 | tee -a "$RUNNER_TEMP/out.txt" || rc=1
+          for name in JPE WUS2 WUS; do
+            var="MEDIA_${name}_SAS_URL"; uri="${!var}"
+            echo "== $name"                      | tee -a "$out"
+            "$N" dehydrate --quiet --uri "$uri" --expiry 20m --min-dehydrate-size 2000000 --keepalive-interval 5d \
+              --runner github-actions --only-if-stale 6h 2>&1 | tee -a "$out" || rc=1
+            "$N" keepalive --quiet --uri "$uri" --keepalive-interval 5d --runner github-actions \
+              --expected-runners hexad-vps ado-refresh-drives --only-if-stale 48h 2>&1 | tee -a "$out" || rc=1
           done
+          {
+            echo "summary<<EOF_SUMMARY"
+            grep -E '^(== |SUMMARY |RUNNERS |WARN |ERROR |ERRORS |PASS |transactions: |duration: )' "$out" | cut -c1-300
+            echo "EOF_SUMMARY"
+          } >> "$GITHUB_OUTPUT"
           exit $rc
 
-      - name: Heartbeat (keeps scheduled workflows enabled)
-        if: always()
+  heartbeat:
+    # Keeps the schedule alive: GitHub disables scheduled workflows in public repos after 60 days without repository activity.
+    if: always() && github.repository == 'refops-analysis/refops'
+    needs: run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Weekly heartbeat commit
         env:
-          GH_TOKEN: ${{ github.token }}
+          SUMMARY: ${{ needs.run.outputs.summary }}
+          RUN_RESULT: ${{ needs.run.result }}
         run: |
-          # GitHub disables scheduled workflows in public repos after 60 days without repository activity. Its docs do not say
-          # which activity counts or whether a push to a non-default branch does, so: once a week commit a heartbeat file to the
-          # DEFAULT branch (a push to the repository is the clearest activity), and also call the enable-workflow API.
-          # Branch protection on the default branch would block the push: allow github-actions[bot] or leave it unprotected.
           mkdir -p heartbeat
           last=$(git log -1 --format=%ct -- heartbeat/last-run.txt 2>/dev/null || true)
           last=${last:-0}
           if [ $(( $(date +%s) - last )) -gt $(( 7*86400 )) ]; then
-            { echo "heartbeat $(date -u +%Y-%m-%dT%H:%M:%SZ) run=${{ github.run_id }}"; grep -hE '^(SUMMARY|RUNNERS|WARN)' "$RUNNER_TEMP/out.txt" 2>/dev/null || true; } > heartbeat/last-run.txt
+            {
+              echo "heartbeat $(date -u +%Y-%m-%dT%H:%M:%SZ) run=${GITHUB_RUN_ID} result=$RUN_RESULT"
+              printf '%s\n' "$SUMMARY"
+            } > heartbeat/last-run.txt
             git add heartbeat/last-run.txt
             git -c user.name=nexis-keepalive -c user.email=nexis-keepalive@users.noreply.github.com commit -m "heartbeat $(date -u +%F)"
             git push
           fi
-          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/nexis-keepalive.yml/enable" || echo "::warning::could not call enable-workflow"

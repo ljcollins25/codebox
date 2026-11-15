@@ -34,6 +34,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     public bool DryRun;
 
+    /// <summary>Summary-only output for public logs: counts, durations and runner names, never blob names, paths or URLs.</summary>
+    public bool Quiet;
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> errorKinds = new();
+
     //public bool Force;
 
     // Set to zero to delete ephemeral snapshots immediately
@@ -68,6 +73,25 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     }
 
     public async Task<int> RunAsync()
+    {
+        Console = SummaryConsole.Wrap(Console, Quiet);
+        var watch = Stopwatch.StartNew();
+        try
+        {
+            return await RunLockedAsync();
+        }
+        catch (Exception e) when (Quiet && e is not OperationCanceledException)
+        {
+            Console.WriteLine($"ERROR ghost: {SummaryConsole.ErrorKind(e)}");
+            return 1;
+        }
+        finally
+        {
+            Console.WriteLine($"duration: {watch.Elapsed.TotalSeconds:0.0}s");
+        }
+    }
+
+    private async Task<int> RunLockedAsync()
     {
         var container = GetTargetContainerAndPrefix(out var lockPrefix);
         var tx = new TransactionCounter();
@@ -380,6 +404,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             {
                 ex = exception;
                 Interlocked.Increment(ref failures);
+                errorKinds.AddOrUpdate(SummaryConsole.ErrorKind(exception), 1, (_, v) => v + 1);
             }
             finally
             {
@@ -393,6 +418,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         if (!DryRun && (snapshotsCreated > 0 || transitioningSeen > 0))
         {
             await DeleteOldSnapshotsAsync(targetBlobContainer, prefix, snapshotPolicy);
+        }
+
+        if (!errorKinds.IsEmpty)
+        {
+            Console.WriteLine("ERRORS ghost: " + string.Join(" ", errorKinds.OrderBy(e => e.Key).Select(e => $"{e.Key}={e.Value}")));
         }
 
         Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures}");

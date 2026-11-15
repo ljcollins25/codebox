@@ -225,6 +225,7 @@ public class Program
                     //m.Option(c => ref c.Force, name: "force", description: "Force ghosting files which are up to date.", defaultValue: false);
                     m.Option(c => ref c.RefreshBatches, name: "refresh-batches",
                         description: "Number of refresh batches", defaultValue: 5);
+                    m.Option(c => ref c.Quiet, name: "quiet", description: "Summary-only output for public logs: counts, durations and runner names; no blob names, paths or URLs", defaultValue: false);
                     m.Option(c => ref c.MinDehydrationSize, name: "min-dehydrate-size",
                         description: "Minimum size of files which are dehydrated");
                     return result;
@@ -246,6 +247,7 @@ public class Program
                     m.ParsedOption(c => ref c.OnlyIfStale, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "only-if-stale",
                         description: "Skip when the last successful keep-alive pass is newer than this (e.g. 30h)"));
                     m.Option(c => ref c.ExpectedRunners, name: "expected-runners", description: "Runner names expected on this lock (warn when one has not run for 3 days)", defaultValue: new string[0]);
+                    m.Option(c => ref c.Quiet, name: "quiet", description: "Summary-only output for public logs: counts, durations and runner names; no blob names, paths or URLs", defaultValue: false);
                     m.Option(c => ref c.BatchSize, name: "batch-size", description: "Ghosts per batch; the lease is verified before each batch", defaultValue: 50);
                     m.Option(c => ref c.DryRun, name: "dry-run", description: "Only report what would be kept alive", defaultValue: false);
                     return result;

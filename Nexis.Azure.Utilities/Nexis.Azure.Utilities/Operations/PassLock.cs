@@ -249,7 +249,7 @@ public static class PassRunner
         var leaseId = await lockStore.AcquireAsync(token);
         if (leaseId == null)
         {
-            log($"{passName}: held by another runner; nothing to do");
+            log($"PASS {passName}: held by another runner; nothing to do");
             return 0;
         }
 
@@ -267,13 +267,13 @@ public static class PassRunner
             var result = await work(lease, token);
             if (lease.Lost)
             {
-                log($"{passName}: lease lost during the run; stopped. Another runner holds the lock now");
+                log($"PASS {passName}: lease lost during the run; stopped. Another runner holds the lock now");
                 return result.ExitCode != 0 ? result.ExitCode : 2;
             }
 
             if (!await lease.EnsureHeldAsync(token))
             {
-                log($"{passName}: lease lost before recording the run");
+                log($"PASS {passName}: lease lost before recording the run");
                 return result.ExitCode != 0 ? result.ExitCode : 2;
             }
 
@@ -314,7 +314,7 @@ public static class PassRunner
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            log($"{passName}: could not record last run: {e.Message}");
+            log($"PASS {passName}: could not record last run: {SummaryConsole.ErrorKind(e)}");
         }
         finally
         {
@@ -329,7 +329,7 @@ public static class PassRunner
             && options.Clock() - last < stale)
         {
             var by = state.Metadata.GetValueOrDefault(RunnerKey, "?");
-            log($"{passName}: last success {last:o} by {by} is newer than {stale}; skipping");
+            log($"PASS {passName}: last success {last:o} by {by} is newer than {stale}; skipping");
             return true;
         }
 
