@@ -15,7 +15,7 @@ Anyone can read the Actions logs. Safeguards:
   `RequestFailedException[403/AuthorizationFailure]`. Blob names, paths, container URLs, SAS and exception messages never reach the log, even from a code path that prints them (the filter is a whitelist, covered by tests).
 - No `set -x`; the URLs only live in step env, and secrets are masked by GitHub as a second line of defence only.
 - Triggers are `schedule` and `workflow_dispatch` only, never `pull_request`/`pull_request_target`, so forks cannot reach the secrets. Both jobs also require `github.repository == 'refops-analysis/refops'`.
-- `permissions: contents: read` for the run job; `contents: write` only for the heartbeat job. Use a dedicated Environment or leave Actions' "Allow GitHub Actions to create PRs" untouched; protect nothing else needed.
+- `permissions: contents: read` for the run job; `contents: write` only for the heartbeat job. Optionally put the three SAS secrets in a GitHub Environment limited to the default branch.
 - The workflow's repo secrets are not given to workflows triggered from forks' pull requests; no such trigger exists here anyway.
 
 ## Keeping it enabled (the heartbeat)
