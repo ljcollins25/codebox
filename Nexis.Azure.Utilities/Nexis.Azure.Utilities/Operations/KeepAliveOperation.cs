@@ -8,14 +8,17 @@ using Azure.Storage.Blobs.Specialized;
 
 namespace Nexis.Azure.Utilities;
 
-/// <summary>A ghost as found by Find Blobs by Tags: its name and all of its tags.</summary>
-public record GhostInfo(string Name, IReadOnlyDictionary<string, string> Tags);
+/// <summary>A ghost as found by Find Blobs by Tags: its name and the tags the query returned (Full: all of its tags).</summary>
+public record GhostInfo(string Name, IReadOnlyDictionary<string, string> Tags, bool Full = false);
 
 /// <summary>The blob operations the keep-alive pass needs. Real: <see cref="AzureGhostStore"/>; tests use a fake.</summary>
 public interface IGhostStore
 {
     /// <summary>All blobs tagged ghostd_state=ghost (one Find Blobs by Tags call per 5000 results).</summary>
     Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token);
+
+    /// <summary>All tags of one blob (needed before Set Tags, which replaces them all); null when the blob is gone.</summary>
+    Task<IReadOnlyDictionary<string, string>?> GetTagsAsync(string blobName, CancellationToken token);
 
     /// <summary>One Put Block of a tiny block with the given id. Does not change committed content.</summary>
     Task PutBlockAsync(string blobName, string blockId, CancellationToken token);
@@ -26,43 +29,64 @@ public interface IGhostStore
 
 public sealed class AzureGhostStore(BlobContainerClient Container, string? Prefix, TransactionCounter Tx) : IGhostStore
 {
+    // Find Blobs by Tags returns only the tags NAMED in the expression, and drops blobs lacking a named tag. The ">= ''" conditions
+    // are always true for a present tag, so they bring the tags we need back with each result at no extra call.
+    private static readonly string StateOnly = $"\"{Strings.state}\" = 'ghost'";
+
+    private static readonly string WithKeepAlive = StateOnly +
+        $" AND \"{Strings.block_prefix}\" >= '' AND \"{Strings.keepalive_due}\" >= '' AND \"{Strings.keepalive_time}\" >= ''";
+
     public async Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
     {
-        var names = new List<string>();
-        var query = $"\"{Strings.state}\" = 'ghost'";
+        var tagged = await QueryAsync(WithKeepAlive, token);
+        var all = await QueryAsync(StateOnly, token);
+
+        var result = new List<GhostInfo>(tagged.Values);
+        // Ghosts without keep-alive tags (made before keep-alive existed): few and always due, so read their full tags once
+        var legacy = all.Keys.Where(n => !tagged.ContainsKey(n)).ToList();
+        var legacyInfos = new System.Collections.Concurrent.ConcurrentBag<GhostInfo>();
+        await Parallel.ForEachAsync(legacy, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (name, ct) =>
+        {
+            var tags = await GetTagsAsync(name, ct);
+            if (tags != null && tags.GetValueOrDefault(Strings.state) == "ghost")
+            {
+                legacyInfos.Add(new GhostInfo(name, tags, Full: true));
+            }
+        });
+        result.AddRange(legacyInfos);
+        return result;
+    }
+
+    private async Task<Dictionary<string, GhostInfo>> QueryAsync(string query, CancellationToken token)
+    {
+        var found = new Dictionary<string, GhostInfo>(StringComparer.Ordinal);
         await foreach (var page in Container.FindBlobsByTagsAsync(query, token).AsPages().WithCancellation(token))
         {
             Tx.Count("FindBlobsByTags");
             foreach (var item in page.Values)
             {
-                // Container-wide query: drop everything outside the prefix here, before anything is read further or written
+                // Container-wide query: drop everything outside the prefix here, before anything else is read or written
                 if (Prefix == null || item.BlobName.StartsWith(Prefix, StringComparison.Ordinal))
                 {
-                    names.Add(item.BlobName);
+                    found[item.BlobName] = new GhostInfo(item.BlobName, new Dictionary<string, string>(item.Tags));
                 }
             }
         }
 
-        // Find Blobs by Tags returns only the tags named in the query (here just the state), so read the full tag set of each ghost
-        var result = new System.Collections.Concurrent.ConcurrentBag<GhostInfo>();
-        await Parallel.ForEachAsync(names, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (name, ct) =>
-        {
-            try
-            {
-                Tx.Count("GetTags");
-                var tags = (await Container.GetBlobClient(name).GetTagsAsync(cancellationToken: ct)).Value.Tags;
-                if (tags.TryGetValue(Strings.state, out var s) && s == "ghost")
-                {
-                    result.Add(new GhostInfo(name, new Dictionary<string, string>(tags)));
-                }
-            }
-            catch (RequestFailedException e) when (e.Status == 404)
-            {
-                // deleted since the query
-            }
-        });
+        return found;
+    }
 
-        return result.ToList();
+    public async Task<IReadOnlyDictionary<string, string>?> GetTagsAsync(string blobName, CancellationToken token)
+    {
+        try
+        {
+            Tx.Count("GetTags");
+            return new Dictionary<string, string>((await Container.GetBlobClient(blobName).GetTagsAsync(cancellationToken: token)).Value.Tags);
+        }
+        catch (RequestFailedException e) when (e.Status == 404)
+        {
+            return null;
+        }
     }
 
     public async Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
@@ -251,6 +275,15 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
                     }
 
                     var blockId = KeepAlive.BlockId(g.Tags.GetValueOrDefault(Strings.block_prefix, ""));
+                    // Set Tags replaces all tags, so a due ghost needs its full set (the query returned only some); not-due ghosts cost nothing
+                    var fullTags = g.Full ? g.Tags : await store.GetTagsAsync(g.Name, ct2);
+                    if (fullTags == null || fullTags.GetValueOrDefault(Strings.state) != "ghost")
+                    {
+                        Interlocked.Increment(ref skipped);
+                        return; // hydrated or deleted since the query
+                    }
+
+                    g = g with { Tags = fullTags, Full = true };
                     await store.PutBlockAsync(g.Name, blockId, ct2);
 
                     var tags = new Dictionary<string, string>(g.Tags)

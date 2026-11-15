@@ -15,12 +15,22 @@ public class KeepAliveTests
         public List<(string Name, string Id)> Puts = [];
         public List<(string Name, Dictionary<string, string> Tags)> TagWrites = [];
         public int Finds;
+        public int TagReads;
+        public Action<string>? OnTagRead;
         public Func<string, Exception?>? FailPut;
 
         public Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
         {
             Finds++;
             return Task.FromResult<IReadOnlyList<GhostInfo>>(Ghosts);
+        }
+
+        public Task<IReadOnlyDictionary<string, string>?> GetTagsAsync(string blobName, CancellationToken token)
+        {
+            Interlocked.Increment(ref TagReads);
+            OnTagRead?.Invoke(blobName);
+            var g = Ghosts.FirstOrDefault(x => x.Name == blobName);
+            return Task.FromResult<IReadOnlyDictionary<string, string>?>(g?.Tags);
         }
 
         public Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
@@ -305,6 +315,47 @@ public class KeepAliveTests
         {
             text.Should().NotContain(secret);
         }
+    }
+
+    [Fact]
+    public async Task Not_due_ghosts_cost_no_per_ghost_calls()
+    {
+        var store = new FakeGhostStore(
+            Ghost("a", TimeSpan.FromDays(2), TimeSpan.FromDays(1)),
+            Ghost("b", TimeSpan.FromDays(3), TimeSpan.FromDays(1)));
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.TagReads.Should().Be(0);
+        store.Writes.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Due_ghost_reads_its_full_tags_once_and_writes_put_block_plus_set_tags()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)), Ghost("b", TimeSpan.FromDays(3), TimeSpan.FromDays(1)));
+        var (op, _) = Make();
+
+        await op.RunAsync(store, new FakeLockStore());
+
+        store.TagReads.Should().Be(1);
+        store.Puts.Should().HaveCount(1);
+        store.TagWrites.Should().HaveCount(1);
+        store.TagWrites[0].Tags.Should().ContainKey("ghostd_state", "the replace-all Set Tags keeps the tags the query did not return");
+    }
+
+    [Fact]
+    public async Task Ghost_gone_or_hydrated_between_query_and_write_is_skipped_without_writes()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        var (op, console) = Make();
+        store.OnTagRead = _ => store.Ghosts.Clear();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Writes.Should().Be(0);
+        console.Out.ToString()!.Should().Contain("skipped=1");
     }
 
     [Fact]
