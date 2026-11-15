@@ -28,21 +28,41 @@ public sealed class AzureGhostStore(BlobContainerClient Container, string? Prefi
 {
     public async Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
     {
-        var result = new List<GhostInfo>();
+        var names = new List<string>();
         var query = $"\"{Strings.state}\" = 'ghost'";
         await foreach (var page in Container.FindBlobsByTagsAsync(query, token).AsPages().WithCancellation(token))
         {
             Tx.Count("FindBlobsByTags");
             foreach (var item in page.Values)
             {
+                // Container-wide query: drop everything outside the prefix here, before anything is read further or written
                 if (Prefix == null || item.BlobName.StartsWith(Prefix, StringComparison.Ordinal))
                 {
-                    result.Add(new GhostInfo(item.BlobName, new Dictionary<string, string>(item.Tags)));
+                    names.Add(item.BlobName);
                 }
             }
         }
 
-        return result;
+        // Find Blobs by Tags returns only the tags named in the query (here just the state), so read the full tag set of each ghost
+        var result = new System.Collections.Concurrent.ConcurrentBag<GhostInfo>();
+        await Parallel.ForEachAsync(names, new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token }, async (name, ct) =>
+        {
+            try
+            {
+                Tx.Count("GetTags");
+                var tags = (await Container.GetBlobClient(name).GetTagsAsync(cancellationToken: ct)).Value.Tags;
+                if (tags.TryGetValue(Strings.state, out var s) && s == "ghost")
+                {
+                    result.Add(new GhostInfo(name, new Dictionary<string, string>(tags)));
+                }
+            }
+            catch (RequestFailedException e) when (e.Status == 404)
+            {
+                // deleted since the query
+            }
+        });
+
+        return result.ToList();
     }
 
     public async Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
