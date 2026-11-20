@@ -107,7 +107,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     private async Task<PassResult> RunPassAsync(PassLease lease)
     {
-        int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0;
+        int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0, ignored = 0, notBlock = 0;
         var stats = new Stats();
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
 
@@ -128,6 +128,14 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             .Where(b => !b.Name.StartsWith(prefix + "nexis/locks/", StringComparison.Ordinal))
             .OrderBy(b => b.Name).ToListAsync();
         var snapshotPolicy = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        // .ghostignore.json at the scan root: one GET per pass.
+        // A file we cannot trust or read: ghost nothing new this pass, but keep refreshing existing ghosts; exit non-zero at the end.
+        var ignoreRules = await ReadIgnoreRulesAsync(targetBlobContainer, prefix);
+        if (ignoreRules.Error != null)
+        {
+            Console.WriteLine($"ERROR ghost: {ignoreRules.Error}; nothing will be ghosted this pass (keepalive is unaffected)");
+        }
 
 
         using var progress = Helpers.ReportProgressAsync(TimeSpan.FromSeconds(5), () =>
@@ -155,6 +163,28 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             BlobState state = GetBlobState(blob);
             if (state == BlobState.transitioning) Interlocked.Increment(ref transitioningSeen);
             var logPrefix = $"[{state.ToString().PadRight(15, ' ')}] {GetName(path)}";
+            // Retain referenced snapshots for EVERY listed blob, before any early return below (a transitioning blob's data is only in its snapshot)
+            if (GhostIgnoreRules.SnapshotToRetain(readTags) is { } retainedSnapshot)
+            {
+                snapshotPolicy[retainedSnapshot] = DateTime.MaxValue;
+            }
+
+            var candidate = ignoreRules.Classify(path, blob.Properties.BlobType, prefix);
+            if (candidate == GhostCandidate.IgnoreFile) return;
+            if (candidate == GhostCandidate.NotBlock)
+            {
+                Interlocked.Increment(ref notBlock);
+                Console.WriteLine($"{logPrefix}: skipped, not a block blob");
+                return;
+            }
+            // Existing ghosts under an ignored prefix (trusted file) keep today's handling; with an untrusted file nothing is ghosted.
+            if (ignoreRules.LeaveAlone(candidate, state is BlobState.ghost or BlobState.transitioning))
+            {
+                Interlocked.Increment(ref ignored);
+                Console.WriteLine($"{logPrefix}: ignored (.ghostignore.json)");
+                return;
+            }
+
             try
             {
                 Interlocked.Increment(ref stats.BlobCount);
@@ -425,14 +455,33 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             Console.WriteLine("ERRORS ghost: " + string.Join(" ", errorKinds.OrderBy(e => e.Key).Select(e => $"{e.Key}={e.Value}")));
         }
 
-        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures}");
-        return new PassResult(failures > 0 ? 1 : 0, new Dictionary<string, string>
+        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock}");
+        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, new Dictionary<string, string>
         {
             ["blobs"] = stats.BlobCount.ToString(),
             ["ghosted"] = ghosted.ToString(),
             ["hydrated"] = hydrated.ToString(),
             ["failed"] = failures.ToString(),
+            ["ignored"] = ignored.ToString(),
+            ["not-block"] = notBlock.ToString(),
         });
+    }
+
+    private async Task<GhostIgnoreRules> ReadIgnoreRulesAsync(BlobContainerClient container, string? prefix)
+    {
+        try
+        {
+            var content = await container.GetBlobClient(GhostIgnoreRules.FileBlobName(prefix)).DownloadContentAsync(token);
+            return GhostIgnoreRules.FromContent(content.Value.Content.ToString());
+        }
+        catch (RequestFailedException e) when (e.Status == 404)
+        {
+            return GhostIgnoreRules.None;
+        }
+        catch (RequestFailedException e)
+        {
+            return GhostIgnoreRules.Untrusted($"{GhostIgnoreRules.FileName}: cannot be read (HTTP {e.Status})");
+        }
     }
 
     /// <summary>

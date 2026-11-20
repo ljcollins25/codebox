@@ -397,4 +397,33 @@ public class KeepAliveTests
         var act = () => KeepAlive.BlockId("");
         act.Should().Throw<InvalidOperationException>();
     }
+
+    [Fact]
+    public async Task Ghost_under_an_ignored_prefix_is_still_found_and_refreshed()
+    {
+        // keepalive finds ghosts by tag query, never by listing, so .ghostignore.json does not affect it
+        GhostIgnoreRules.Parse("""{"version":1,"ignore":{"prefixes":["jobs/"]}}""").Classify("jobs/state.json", global::Azure.Storage.Blobs.Models.BlobType.Block, null)
+            .Should().Be(GhostCandidate.Ignored);
+        var store = new FakeGhostStore(Ghost("jobs/state.json", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Puts.Should().ContainSingle().Which.Name.Should().Be("jobs/state.json");
+        store.TagWrites.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task Keepalive_is_unaffected_by_a_bad_ghostignore_file()
+    {
+        // keepalive never reads .ghostignore.json (it has no access to it: tag query only), so even an untrusted file changes nothing
+        GhostIgnoreRules.FromContent("not json").Error.Should().NotBeNull();
+        var store = new FakeGhostStore(Ghost("jobs/a.bin", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)), Ghost("other/b.bin", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)));
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Puts.Should().HaveCount(2);
+        store.TagWrites.Should().HaveCount(2);
+    }
 }
