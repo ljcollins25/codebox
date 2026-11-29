@@ -81,6 +81,9 @@ public class KeepAliveTests
 
         public Task WriteMetadataAsync(string leaseId, IDictionary<string, string> metadata, CancellationToken token)
         {
+            // like Azure: a metadata name must be a C# identifier, else 400 InvalidMetadata
+            foreach (var k in metadata.Keys)
+                if (!System.Text.RegularExpressions.Regex.IsMatch(k, "^[A-Za-z_][A-Za-z0-9_]*$")) throw new RequestFailedException(400, $"invalid metadata name '{k}'", "InvalidMetadata", null);
             Written = new Dictionary<string, string>(metadata);
             return Task.CompletedTask;
         }
@@ -117,6 +120,14 @@ public class KeepAliveTests
         };
         configure?.Invoke(op);
         return (op, console);
+    }
+
+    [Fact]
+    public void Dehydrate_pass_counts_are_valid_metadata_names()
+    {
+        var counts = DehydrateOperation.SummaryCounts(10, 1, 2, 0, 3, 4, 5);
+        Assert.All(counts.Keys, k => Assert.Matches("^[A-Za-z_][A-Za-z0-9_]*$", k));
+        Assert.Equal("4", counts["not_block"]); Assert.Equal("5", counts["changed"]);
     }
 
     [Fact]

@@ -107,7 +107,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     private async Task<PassResult> RunPassAsync(PassLease lease)
     {
-        int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0, ignored = 0, notBlock = 0;
+        int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0, ignored = 0, notBlock = 0, changed = 0;
         var stats = new Stats();
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
 
@@ -430,6 +430,13 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     }
                 }
             }
+            catch (RequestFailedException exception) when (exception.Status == 412)
+            {
+                // The blob changed after it was listed (a writer touched it): it is in use, so it is left for the next pass.
+                // Not a failure: counting it as one kept every pass from recording last_success while the drive was busy.
+                ex = exception;
+                Interlocked.Increment(ref changed);
+            }
             catch (Exception exception)
             {
                 ex = exception;
@@ -455,17 +462,22 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             Console.WriteLine("ERRORS ghost: " + string.Join(" ", errorKinds.OrderBy(e => e.Key).Select(e => $"{e.Key}={e.Value}")));
         }
 
-        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock}");
-        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, new Dictionary<string, string>
-        {
-            ["blobs"] = stats.BlobCount.ToString(),
-            ["ghosted"] = ghosted.ToString(),
-            ["hydrated"] = hydrated.ToString(),
-            ["failed"] = failures.ToString(),
-            ["ignored"] = ignored.ToString(),
-            ["not-block"] = notBlock.ToString(),
-        });
+        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock} changed={changed}");
+        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, SummaryCounts(stats.BlobCount, ghosted, hydrated, failures, ignored, notBlock, changed));
     }
+
+    /// <summary>The counts a successful pass writes into the lock blob's metadata. Metadata names must be C# identifiers:
+    /// "not-block" made that write fail (400 InvalidMetadata) on every successful pass, so last_success was never recorded.</summary>
+    public static Dictionary<string, string> SummaryCounts(long blobs, int ghosted, int hydrated, int failures, int ignored, int notBlock, int changed) => new()
+    {
+        ["blobs"] = blobs.ToString(),
+        ["ghosted"] = ghosted.ToString(),
+        ["hydrated"] = hydrated.ToString(),
+        ["failed"] = failures.ToString(),
+        ["ignored"] = ignored.ToString(),
+        ["not_block"] = notBlock.ToString(),
+        ["changed"] = changed.ToString(),
+    };
 
     private async Task<GhostIgnoreRules> ReadIgnoreRulesAsync(BlobContainerClient container, string? prefix)
     {
