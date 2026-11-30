@@ -170,6 +170,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
     public Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
 
     public TimeSpan RenewEvery = PassLease.DefaultRenewEvery;
+    private IRunLog? runLog;
 
     public async Task<int> RunAsync()
     {
@@ -180,7 +181,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var locks = new AzureLockStore(container.GetBlockBlobClient(prefix + KeepAlive.LockBlobName), tx);
         try
         {
-            return await RunAsync(ghosts, locks);
+            return await RunAsync(ghosts, locks, DryRun ? null : new AzureRunLog(container, prefix, tx, Clock));
         }
         finally
         {
@@ -189,8 +190,9 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
     }
 
     /// <summary>The pass with its stores supplied (tests pass fakes).</summary>
-    public async Task<int> RunAsync(IGhostStore ghostStore, ILockStore lockStore)
+    public async Task<int> RunAsync(IGhostStore ghostStore, ILockStore lockStore, IRunLog? runLog = null)
     {
+        this.runLog = runLog;
         Console = SummaryConsole.Wrap(Console, Quiet);
         var watch = System.Diagnostics.Stopwatch.StartNew();
         try
@@ -210,7 +212,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
     private Task<int> RunPassAsync(IGhostStore ghostStore, ILockStore lockStore)
     {
-        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, RenewEvery = RenewEvery, Clock = Clock };
+        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, RenewEvery = RenewEvery, Clock = Clock, RunLog = runLog };
         return PassRunner.RunAsync(lockStore, options, "keepalive", Console.WriteLine,
             (lease, ct) => WorkAsync(ghostStore, lease, ct), token);
     }

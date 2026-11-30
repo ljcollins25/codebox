@@ -96,7 +96,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         var container = GetTargetContainerAndPrefix(out var lockPrefix);
         var tx = new TransactionCounter();
         var locks = new AzureLockStore(container.GetBlockBlobClient(lockPrefix + LockBlobName), tx);
-        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = Clock };
+        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = Clock, RunLog = DryRun ? null : new AzureRunLog(container, lockPrefix, tx, Clock) };
         if (RefreshInterval != null)
         {
             Console.WriteLine("dehydrate: --refresh-interval is deprecated and ignored; keep-alive is the separate 'keepalive' command");

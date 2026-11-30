@@ -122,6 +122,104 @@ public class KeepAliveTests
         return (op, console);
     }
 
+    private sealed class FakeRunLog : IRunLog
+    {
+        public readonly List<System.Text.Json.JsonElement> Lines = [];
+        public bool Fail;
+
+        public Task AppendAsync(string line, CancellationToken token)
+        {
+            if (Fail) throw new RequestFailedException(403, "no append permission", "AuthorizationPermissionMismatch", null);
+            line.Should().NotContain("\n");
+            Lines.Add(System.Text.Json.JsonDocument.Parse(line).RootElement);
+            return Task.CompletedTask;
+        }
+    }
+
+    private static PassOptions LogOptions(FakeRunLog runLog, TimeSpan? onlyIfStale = null) =>
+        new() { Runner = "aca-wus2", Host = "box-1", Version = "1.0.0-test", Clock = () => Now, OnlyIfStale = onlyIfStale, RunLog = runLog };
+
+    [Fact]
+    public async Task Run_log_gets_a_start_line_and_an_end_line_with_the_counts()
+    {
+        var runLog = new FakeRunLog();
+        var counts = DehydrateOperation.SummaryCounts(200, 3, 0, 0, 70, 5, 2);
+
+        var exit = await PassRunner.RunAsync(new FakeLockStore(), LogOptions(runLog), "ghost", _ => { }, (_, _) => Task.FromResult(new PassResult(0, counts)), default);
+
+        exit.Should().Be(0);
+        runLog.Lines.Should().HaveCount(2);
+        var (start, end) = (runLog.Lines[0], runLog.Lines[1]);
+        start.GetProperty("t").GetString().Should().Be("start");
+        end.GetProperty("t").GetString().Should().Be("end");
+        end.GetProperty("run").GetString().Should().Be(start.GetProperty("run").GetString());
+        foreach (var line in runLog.Lines)
+        {
+            line.GetProperty("pass").GetString().Should().Be("ghost");
+            line.GetProperty("runner").GetString().Should().Be("aca-wus2");
+            line.GetProperty("host").GetString().Should().Be("box-1");
+            line.GetProperty("ver").GetString().Should().Be("1.0.0-test");
+        }
+
+        end.GetProperty("result").GetString().Should().Be("ok");
+        end.GetProperty("exit").GetInt32().Should().Be(0);
+        end.GetProperty("n").GetProperty("blobs").GetInt64().Should().Be(200);
+        end.GetProperty("n").GetProperty("ghosted").GetInt64().Should().Be(3);
+        end.GetRawText().Length.Should().BeLessThan(400, "an entry stays small");
+    }
+
+    [Fact]
+    public async Task Run_log_gets_one_skip_line_naming_whose_success_is_recent()
+    {
+        var runLog = new FakeRunLog();
+        var locks = new FakeLockStore();
+        locks.Metadata["last_success"] = (Now - TimeSpan.FromHours(1)).UtcDateTime.ToString("o");
+        locks.Metadata["runner"] = "hexad-vps";
+        bool worked = false;
+
+        var exit = await PassRunner.RunAsync(locks, LogOptions(runLog, TimeSpan.FromHours(5)), "ghost", _ => { }, (_, _) => { worked = true; return Task.FromResult(new PassResult(0, new Dictionary<string, string>())); }, default);
+
+        exit.Should().Be(0);
+        worked.Should().BeFalse();
+        runLog.Lines.Should().ContainSingle();
+        runLog.Lines[0].GetProperty("t").GetString().Should().Be("skip");
+        runLog.Lines[0].GetProperty("by").GetString().Should().Be("hexad-vps");
+    }
+
+    [Fact]
+    public async Task Run_log_gets_one_held_line_when_another_runner_has_the_lock()
+    {
+        var runLog = new FakeRunLog();
+
+        await PassRunner.RunAsync(new FakeLockStore { HeldByOther = true }, LogOptions(runLog), "keepalive", _ => { }, (_, _) => throw new InvalidOperationException("must not run"), default);
+
+        runLog.Lines.Should().ContainSingle();
+        runLog.Lines[0].GetProperty("t").GetString().Should().Be("held");
+        runLog.Lines[0].GetProperty("pass").GetString().Should().Be("keepalive");
+    }
+
+    [Fact]
+    public async Task A_run_log_that_cannot_be_written_does_not_fail_the_pass()
+    {
+        var runLog = new FakeRunLog { Fail = true };
+        var said = new List<string>();
+        var locks = new FakeLockStore();
+
+        var exit = await PassRunner.RunAsync(locks, LogOptions(runLog), "ghost", said.Add, (_, _) => Task.FromResult(new PassResult(0, new Dictionary<string, string> { ["blobs"] = "1" })), default);
+
+        exit.Should().Be(0);
+        locks.Written.Should().ContainKey("last_success");
+        said.Should().Contain(l => l.Contains("could not write the run log"));
+    }
+
+    [Fact]
+    public void Run_log_blobs_are_one_per_month_with_numbered_overflow_parts()
+    {
+        var at = new DateTimeOffset(2026, 11, 30, 23, 59, 0, TimeSpan.Zero);
+        AzureRunLog.BlobName(null, at, 1).Should().Be("nexis/logs/runs-2026-11.jsonl");
+        AzureRunLog.BlobName("sub/", at, 2).Should().Be("sub/nexis/logs/runs-2026-11.2.jsonl");
+    }
+
     [Fact]
     public void Dehydrate_pass_counts_are_valid_metadata_names()
     {

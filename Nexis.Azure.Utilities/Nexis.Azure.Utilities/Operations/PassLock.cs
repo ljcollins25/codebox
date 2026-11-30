@@ -212,6 +212,13 @@ public record PassOptions
     public TimeSpan RenewEvery { get; init; } = PassLease.DefaultRenewEvery;
 
     public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+
+    /// <summary>Where each run leaves its lines (start/end, or skip/held). Null: no run log.</summary>
+    public IRunLog? RunLog { get; init; }
+
+    /// <summary>The machine this runs on and this build's version, as written to the run log.</summary>
+    public string Host { get; init; } = Environment.MachineName;
+    public string Version { get; init; } = RunLogEntry.Version;
 }
 
 /// <summary>What a pass did: exit code and the counts to record on the lock blob when it succeeded.</summary>
@@ -235,6 +242,39 @@ public static class PassRunner
         Func<PassLease, CancellationToken, Task<PassResult>> work,
         CancellationToken token)
     {
+        var runId = Guid.NewGuid().ToString("N")[..8];
+        var watch = Stopwatch.StartNew();
+
+        // One line of the run log; a failure to write it is reported and never fails the pass
+        async Task Note(string type, Action<Dictionary<string, object?>>? more = null)
+        {
+            if (options.RunLog == null) return;
+            try
+            {
+                var entry = RunLogEntry.New(options, passName, type, runId);
+                more?.Invoke(entry);
+                await options.RunLog.AppendAsync(System.Text.Json.JsonSerializer.Serialize(entry), token);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                log($"PASS {passName}: could not write the run log: {SummaryConsole.ErrorKind(e)}");
+            }
+        }
+
+        void Fresh(Dictionary<string, object?> entry, LockState s)
+        {
+            entry["lastSuccess"] = s.Metadata.GetValueOrDefault(LastSuccess);
+            entry["by"] = s.Metadata.GetValueOrDefault(RunnerKey);
+        }
+
+        void End(Dictionary<string, object?> entry, string result, PassResult? r, Exception? error = null)
+        {
+            entry["result"] = result;
+            if (r != null) { entry["exit"] = r.ExitCode; entry["n"] = RunLogEntry.Counts(r.Counts); }
+            if (error != null) entry["error"] = SummaryConsole.ErrorKind(error);
+            entry["s"] = Math.Round(watch.Elapsed.TotalSeconds, 1);
+        }
+
         if (options.OnlyIfStale is { } stale)
         {
             var state0 = await lockStore.ReadAsync(token);
@@ -242,6 +282,7 @@ public static class PassRunner
             {
                 // Skipped, but still record that this runner ran (a silently disabled scheduler must be noticed)
                 await RecordSeenAsync(lockStore, options, passName, log, token);
+                await Note("skip", e => Fresh(e, state0));
                 return 0;
             }
         }
@@ -250,6 +291,7 @@ public static class PassRunner
         if (leaseId == null)
         {
             log($"PASS {passName}: held by another runner; nothing to do");
+            await Note("held");
             return 0;
         }
 
@@ -261,24 +303,48 @@ public static class PassRunner
             if (options.OnlyIfStale is { } stale2 && IsFresh(state, options, stale2, passName, log))
             {
                 await lockStore.WriteMetadataAsync(leaseId, Merge(state.Metadata, options, null), token);
+                await Note("skip", e => Fresh(e, state));
                 return 0;
             }
 
-            var result = await work(lease, token);
+            await Note("start");
+            PassResult result;
+            try
+            {
+                result = await work(lease, token);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                await Note("end", x => End(x, "error", null, e));
+                throw;
+            }
+
             if (lease.Lost)
             {
                 log($"PASS {passName}: lease lost during the run; stopped. Another runner holds the lock now");
+                await Note("end", x => End(x, "lease-lost", result));
                 return result.ExitCode != 0 ? result.ExitCode : 2;
             }
 
             if (!await lease.EnsureHeldAsync(token))
             {
                 log($"PASS {passName}: lease lost before recording the run");
+                await Note("end", x => End(x, "lease-lost", result));
                 return result.ExitCode != 0 ? result.ExitCode : 2;
             }
 
             // last_run_<runner> is recorded for every run; last_success only when it succeeded (no last_success: fallbacks keep trying)
-            await lockStore.WriteMetadataAsync(leaseId, Merge(state.Metadata, options, result.ExitCode == 0 ? result.Counts : null), token);
+            try
+            {
+                await lockStore.WriteMetadataAsync(leaseId, Merge(state.Metadata, options, result.ExitCode == 0 ? result.Counts : null), token);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                await Note("end", x => End(x, "lock-write-failed", result, e));
+                throw;
+            }
+
+            await Note("end", x => End(x, result.ExitCode == 0 ? "ok" : "failed", result));
             return result.ExitCode;
         }
         finally
