@@ -45,7 +45,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     public TimeSpan EphemeralSnapshotDeleteDelay = ParseTimeSpan("5m");
 
     // Ghosts are kept alive by the separate keep-alive pass (KeepAliveOperation); the ghost pass only sets the first due time.
-    public TimeSpan KeepAliveInterval = ParseTimeSpan("5d");
+    public TimeSpan KeepAliveInterval = ParseTimeSpan("3d");   // 2026-11-30 (owner): a new ghost is first due in 3 days (was 5)
 
     // Deprecated: accepted so that existing unit files keep working, no longer used (refresh became the keep-alive pass)
     public TimeSpan? RefreshInterval;
@@ -403,11 +403,15 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
                 // Blocks are left uncommitted intentionally so that blob is materialized on demand
 
-                Console.WriteLine($"{logPrefix}: Finalizing ghosting. Tag condition = \"{tagCondition}\"");
+                // 2026-11-30 (owner): the tag write only lands if every tag still has the value read at the start of this blob's pass, so a tag another
+                // writer changed meanwhile is never put back; refused (412) = the blob changed while ghosting, counted as changed, no retry (the next pass decides again)
+                var finalCondition = Helpers.ExactTagCondition(readTags) is { } exact
+                    ? (readTags.ContainsKey(Strings.last_access) ? exact : exact + " AND " + tagCondition)
+                    : tagCondition;
+                Console.WriteLine($"{logPrefix}: Finalizing ghosting. Tag condition = \"{finalCondition}\"");
                 await blobClient.SetTagsAsync(tags, new BlobRequestConditions()
                 {
-                    //IfMatch = commitResponse.Value.ETag
-                    TagConditions = tagCondition
+                    TagConditions = finalCondition
                 }, cancellationToken: token);
                 Interlocked.Increment(ref ghosted);
 

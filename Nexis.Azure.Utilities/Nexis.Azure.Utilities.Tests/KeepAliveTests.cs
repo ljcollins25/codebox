@@ -25,12 +25,19 @@ public class KeepAliveTests
             return Task.FromResult<IReadOnlyList<GhostInfo>>(Ghosts);
         }
 
+        /// <summary>The blob's tags as they are now (a write or a test's "another writer" changes them); a blob not here has its query tags.</summary>
+        public Dictionary<string, Dictionary<string, string>?> Current = [];
+        /// <summary>Called just before each tag write is judged: a test changes Current here to play another writer.</summary>
+        public Action<string, int>? BeforeSetTags;
+        public int SetTagCalls;
+
+        Dictionary<string, string>? Now(string name) => Current.TryGetValue(name, out var c) ? c : Ghosts.FirstOrDefault(x => x.Name == name)?.Tags is { } t ? new Dictionary<string, string>(t) : null;
+
         public Task<IReadOnlyDictionary<string, string>?> GetTagsAsync(string blobName, CancellationToken token)
         {
             Interlocked.Increment(ref TagReads);
             OnTagRead?.Invoke(blobName);
-            var g = Ghosts.FirstOrDefault(x => x.Name == blobName);
-            return Task.FromResult<IReadOnlyDictionary<string, string>?>(g?.Tags);
+            lock (Current) return Task.FromResult<IReadOnlyDictionary<string, string>?>(Now(blobName) is { } t ? new Dictionary<string, string>(t) : null);
         }
 
         public Task PutBlockAsync(string blobName, string blockId, CancellationToken token)
@@ -40,8 +47,18 @@ public class KeepAliveTests
             return Task.CompletedTask;
         }
 
+        public Func<int, Exception?>? SetTagsThrows;
+        /// <summary>Like Azure with the exact tag condition: the write lands only when every tag still has the value read (ghost.Tags).</summary>
         public Task<bool> SetTagsAsync(GhostInfo ghost, IDictionary<string, string> tags, CancellationToken token)
         {
+            lock (Current)
+            {
+                if (SetTagsThrows?.Invoke(SetTagCalls) is { } boom) { SetTagCalls++; throw boom; }
+                BeforeSetTags?.Invoke(ghost.Name, SetTagCalls++);
+                var now = Now(ghost.Name);
+                if (now == null || ghost.Tags.Any(kv => !now.TryGetValue(kv.Key, out var v) || v != kv.Value)) return Task.FromResult(false);
+                Current[ghost.Name] = new Dictionary<string, string>(tags);
+            }
             lock (TagWrites) TagWrites.Add((ghost.Name, new Dictionary<string, string>(tags)));
             return Task.FromResult(true);
         }
@@ -246,7 +263,7 @@ public class KeepAliveTests
         id.Length.Should().Be(Prefix.Length + 5);
         id.StartsWith(Prefix, StringComparison.Ordinal).Should().BeFalse();
         var tags = store.TagWrites[0].Tags;
-        tags["ghostd_keepalive_due"].Should().Be((Now + TimeSpan.FromDays(5)).UtcDateTime.ToString("o"));
+        tags["ghostd_keepalive_due"].Should().Be((Now + TimeSpan.FromDays(3)).UtcDateTime.ToString("o"));
         tags["ghostd_keepalive_time"].Should().Be(Now.UtcDateTime.ToString("o"));
         tags["ghostd_block_prefix"].Should().Be(Prefix);
         locks.Written.Should().NotBeNull();
@@ -534,5 +551,73 @@ public class KeepAliveTests
 
         store.Puts.Should().HaveCount(2);
         store.TagWrites.Should().HaveCount(2);
+    }
+
+    // ---- 2026-11-30 (owner): tag writes are read-modify-write with the full set as the condition; 3-day interval
+
+    [Fact]
+    public void The_default_interval_is_three_days_and_the_condition_names_every_tag_read()
+    {
+        Make().Op.KeepAliveInterval.Should().Be(TimeSpan.FromDays(3));
+        Helpers.ExactTagCondition(new Dictionary<string, string> { ["ghostd_state"] = "ghost", ["b"] = "it's" })
+            .Should().Be("\"b\" = 'it''s' AND \"ghostd_state\" = 'ghost'");
+        Helpers.ExactTagCondition(new Dictionary<string, string>()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task A_tag_another_writer_changed_is_kept_and_the_write_is_retried_on_the_fresh_set()
+    {
+        var store = new FakeGhostStore(Ghost("a", dueIn: TimeSpan.FromHours(-1), lastAgo: TimeSpan.FromDays(4)));
+        store.BeforeSetTags = (name, call) => { if (call == 0) store.Current[name] = new Dictionary<string, string>(store.Ghosts[0].Tags) { ["ghostd_size"] = "21" }; };
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.SetTagCalls.Should().Be(2);
+        var final = store.Current["a"]!;
+        final["ghostd_size"].Should().Be("21");   // not put back to the 20 read first
+        final["ghostd_keepalive_time"].Should().Be(Now.UtcDateTime.ToString("o"));
+        store.Puts.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task A_ghost_hydrated_during_the_pass_is_not_retried_and_its_tags_are_left_alone()
+    {
+        var store = new FakeGhostStore(Ghost("a", dueIn: TimeSpan.FromHours(-1), lastAgo: TimeSpan.FromDays(4)));
+        store.BeforeSetTags = (name, call) => store.Current[name] = new Dictionary<string, string> { ["ghostd_state"] = "active" };
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.SetTagCalls.Should().Be(1);
+        store.Current["a"]!.Should().ContainKey("ghostd_state").WhoseValue.Should().Be("active");
+        console.Out.ToString().Should().Contain("kept_alive=1").And.Contain("tags_not_updated=1").And.Contain("failed=0");
+    }
+
+    [Fact]
+    public async Task A_ghost_whose_tags_keep_changing_gets_at_most_two_retries()
+    {
+        var store = new FakeGhostStore(Ghost("a", dueIn: TimeSpan.FromHours(-1), lastAgo: TimeSpan.FromDays(4)));
+        store.BeforeSetTags = (name, call) => store.Current[name] = new Dictionary<string, string>(store.Ghosts[0].Tags) { ["ghostd_size"] = (100 + call).ToString() };
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.SetTagCalls.Should().Be(1 + KeepAliveOperation.TagRetries);
+        store.TagWrites.Should().BeEmpty();
+        console.Out.ToString().Should().Contain("kept_alive=1").And.Contain("tags_not_updated=1").And.Contain("failed=0");
+    }
+
+    [Fact]
+    public async Task A_tag_write_that_errors_after_the_block_is_put_does_not_fail_the_pass()
+    {
+        var store = new FakeGhostStore(Ghost("a", dueIn: TimeSpan.FromHours(-1), lastAgo: TimeSpan.FromDays(4)));
+        store.SetTagsThrows = _ => new RequestFailedException(500, "server busy", "ServerBusy", null);
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Puts.Should().ContainSingle();
+        console.Out.ToString().Should().Contain("kept_alive=1").And.Contain("tags_not_updated=1").And.Contain("failed=0").And.Contain("stale_over_6d=0");
     }
 }

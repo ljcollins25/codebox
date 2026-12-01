@@ -172,6 +172,18 @@ public static class Helpers
 
     public static bool IsAdoBuild = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("BUILD_BUILDID"));
 
+    /// <summary>
+    /// The x-ms-if-tags condition "every tag still has the value I read" (owner 2026-11-30: a tag write is a read-modify-write that never
+    /// stomps tags it did not read). Setting tags does not change a blob's ETag, so If-Match cannot guard a tag write; this does. A blob has
+    /// at most 10 tags, so it is at most 10 comparisons. A tag added after the read cannot be tested (no "absent" in the grammar). Null when nothing was read.
+    /// </summary>
+    public static string? ExactTagCondition(IEnumerable<KeyValuePair<string, string>> readTags)
+    {
+        var parts = readTags.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => $"\"{kv.Key.Replace("\"", "\"\"")}\" = '{kv.Value.Replace("'", "''")}'").ToList();
+        return parts.Count == 0 ? null : string.Join(" AND ", parts);
+    }
+
     internal static class Strings
     {
         public const string tagPrefix = "ghostd_";

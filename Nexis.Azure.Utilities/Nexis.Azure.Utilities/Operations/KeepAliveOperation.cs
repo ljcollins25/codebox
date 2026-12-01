@@ -97,8 +97,9 @@ public sealed class AzureGhostStore(BlobContainerClient Container, string? Prefi
 
     public async Task<bool> SetTagsAsync(GhostInfo ghost, IDictionary<string, string> tags, CancellationToken token)
     {
-        // Only write if the blob is still the same ghost (not hydrated or re-ghosted meanwhile)
-        var condition = $"\"{Strings.state}\" = 'ghost' AND \"{Strings.block_prefix}\" = '{ghost.Tags.GetValueOrDefault(Strings.block_prefix, "")}'";
+        // Only write if every tag still has the value read (the ghost's full set): not hydrated or re-ghosted, and no other tag changed meanwhile (2026-11-30;
+        // before, only state and block prefix were checked, so a tag another writer changed in between was put back to its old value)
+        var condition = Helpers.ExactTagCondition(ghost.Tags) ?? $"\"{Strings.state}\" = 'ghost'";
         try
         {
             Tx.Count("SetTags");
@@ -145,7 +146,11 @@ public static class KeepAlive
 
 public class KeepAliveOperation(IConsole Console, CancellationToken token) : DriveOperationBase(Console, token)
 {
-    public TimeSpan KeepAliveInterval = ParseTimeSpan("5d");
+    /// <summary>2026-11-30 (owner): 3 days (was 5): Azure collects uncommitted blocks 7 days after the last Put Block, so a ghost now has 4 days of slack.</summary>
+    public TimeSpan KeepAliveInterval = ParseTimeSpan("3d");
+
+    /// <summary>How many times a refused tag write (a tag changed since the read) is tried again on a fresh read of the same ghost.</summary>
+    public const int TagRetries = 2;
 
     public int BatchSize = 50;
 
@@ -247,7 +252,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
         due = due.OrderBy(g => TryTime(g.Tags, Strings.keepalive_due) ?? DateTime.MinValue).ThenBy(g => g.Name, StringComparer.Ordinal).ToList();
 
-        int kept = 0, failed = 0, skipped = 0;
+        int kept = 0, failed = 0, skipped = 0, tagsNotUpdated = 0;
         bool stopped = false;
         var nextDue = now + KeepAliveInterval;
         for (int i = 0; i < due.Count && !stopped; i += BatchSize)
@@ -288,22 +293,39 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
                     g = g with { Tags = fullTags, Full = true };
                     await store.PutBlockAsync(g.Name, blockId, ct2);
 
-                    var tags = new Dictionary<string, string>(g.Tags)
+                    // The block is put: the blob's clock is reset and it IS kept alive. The tags below are only the record of it (owner 2026-11-30:
+                    // "strictly a metadata thing"): a tag that cannot be written leaves the ghost due again next pass, and never fails the pass.
+                    last[g.Name] = now;
+                    Interlocked.Increment(ref kept);
+                    try
                     {
-                        [Strings.keepalive_time] = now.ToString("o"),
-                        [Strings.keepalive_due] = nextDue.ToString("o"),
-                    };
-                    if (await store.SetTagsAsync(g, tags, ct2))
-                    {
-                        last[g.Name] = now;
-                        Interlocked.Increment(ref kept);
+                        var prefixRead = g.Tags.GetValueOrDefault(Strings.block_prefix, "");
+                        for (int attempt = 0; ; attempt++)
+                        {
+                            var tags = new Dictionary<string, string>(g.Tags)
+                            {
+                                [Strings.keepalive_time] = now.ToString("o"),
+                                [Strings.keepalive_due] = nextDue.ToString("o"),
+                            };
+                            if (await store.SetTagsAsync(g, tags, ct2)) break;
+
+                            // A tag changed since the read (the write was refused, nothing was overwritten). Read again: still the same ghost -> write
+                            // over the fresh set (at most TagRetries more times); hydrated, re-ghosted or gone -> nothing to record, stop.
+                            var fresh = attempt < TagRetries ? await store.GetTagsAsync(g.Name, ct2) : null;
+                            if (fresh == null || fresh.GetValueOrDefault(Strings.state) != "ghost" || fresh.GetValueOrDefault(Strings.block_prefix, "") != prefixRead)
+                            {
+                                Interlocked.Increment(ref tagsNotUpdated);
+                                Console.WriteLine($"keepalive: {g.Name} changed during the pass; block put, tags left alone");
+                                break;
+                            }
+
+                            g = g with { Tags = fresh, Full = true };
+                        }
                     }
-                    else
+                    catch (Exception e) when (e is not OperationCanceledException)
                     {
-                        // The block was still put, so the blob's clock was reset; tags stay for the next pass to retry
-                        last[g.Name] = now;
-                        Interlocked.Increment(ref skipped);
-                        Console.WriteLine($"keepalive: {g.Name} changed during the pass; tags left alone");
+                        Interlocked.Increment(ref tagsNotUpdated);
+                        Console.WriteLine($"keepalive: {g.Name}: block put, tags not updated ({SummaryConsole.ErrorKind(e)})");
                     }
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
@@ -323,7 +345,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var ageText = oldest == null ? "unknown" : (now - oldest.Value).TotalDays.ToString("0.00") + "d";
         Console.WriteLine(
             $"SUMMARY keepalive: ghosts={ghosts.Count} due={due.Count} kept_alive={kept} not_due={notDue} legacy_tagged={legacy} " +
-            $"skipped={skipped} failed={failed} stale_over_6d={stale} oldest_last_keepalive={oldestText} oldest_age={ageText}" +
+            $"skipped={skipped} failed={failed} tags_not_updated={tagsNotUpdated} stale_over_6d={stale} oldest_last_keepalive={oldestText} oldest_age={ageText}" +
             (stopped ? " STOPPED_LEASE_LOST" : "") + (DryRun ? " DRY_RUN" : ""));
 
         if (!errorKinds.IsEmpty)
@@ -338,6 +360,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
             ["ghosts"] = ghosts.Count.ToString(),
             ["kept_alive"] = kept.ToString(),
             ["failed"] = failed.ToString(),
+            ["tags_not_updated"] = tagsNotUpdated.ToString(),
             ["stale"] = stale.ToString(),
             ["oldest_keepalive"] = oldestText,
         };
