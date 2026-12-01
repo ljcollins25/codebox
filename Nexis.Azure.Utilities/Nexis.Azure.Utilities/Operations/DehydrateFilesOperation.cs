@@ -45,7 +45,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     public TimeSpan EphemeralSnapshotDeleteDelay = ParseTimeSpan("5m");
 
     // Ghosts are kept alive by the separate keep-alive pass (KeepAliveOperation); the ghost pass only sets the first due time.
-    public TimeSpan KeepAliveInterval = ParseTimeSpan("3d");   // 2026-11-30 (owner): a new ghost is first due in 3 days (was 5)
+    public TimeSpan KeepAliveInterval = ParseTimeSpan("3d");   // unused since 2026-11-30: a new ghost gets only keepalive_time (the pass start server time); the keepalive pass decides when it is due
 
     // Deprecated: accepted so that existing unit files keep working, no longer used (refresh became the keep-alive pass)
     public TimeSpan? RefreshInterval;
@@ -110,6 +110,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0, ignored = 0, notBlock = 0, changed = 0;
         var stats = new Stats();
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
+        // owner 2026-11-30: the times written into tags are the storage server's, read once at the start of the scan (a new ghost's
+        // keepalive_time is this, a little before its blocks were staged: it comes due a little early, never late)
+        var serverTime = await Helpers.ServerTimeAsync(targetBlobContainer.GetBlobClient(prefix + LockBlobName), token);
+        if (serverTime == null) Console.WriteLine("dehydrate: the storage server time could not be read; using this machine's clock");
+        Timestamp passTime = (serverTime ?? Clock()).UtcDateTime;
 
         var fileContainer = GetTargetContainerAndPrefix(out var filePrefix, DirectoryUri).FluidSelect(c => DirectoryUri == null ? null : c);
 
@@ -396,10 +401,10 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 tags = RemoveCustomKeys(readTags, BlobState.ghost)
                     .SetItem(Strings.block_prefix, operationTimestamp.ToBlockIdPrefix())
                     .SetItem(Strings.size, snapshotLength.ToString())
-                    .SetItem(Strings.last_refresh_time, Timestamp.Now)
+                    .SetItem(Strings.last_refresh_time, passTime)
                     // Staging the blocks was the blob's last Put Block: the keep-alive clock starts now
-                    .SetItem(Strings.keepalive_time, Timestamp.Now)
-                    .SetItem(Strings.keepalive_due, (Timestamp)(Clock().UtcDateTime + KeepAliveInterval));
+                    .SetItem(Strings.keepalive_time, passTime)
+                    .Remove(Strings.keepalive_due);   // owner 2026-11-30: no stored due time; the keep-alive pass decides from keepalive_time
 
                 // Blocks are left uncommitted intentionally so that blob is materialized on demand
 

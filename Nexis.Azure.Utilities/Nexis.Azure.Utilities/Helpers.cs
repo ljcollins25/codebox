@@ -184,6 +184,16 @@ public static class Helpers
         return parts.Count == 0 ? null : string.Join(" AND ", parts);
     }
 
+    /// <summary>
+    /// The storage service's clock (the Date header of one Get Blob Properties on <paramref name="blob"/>, the pass's lock blob): owner 2026-11-30,
+    /// the times a pass writes into tags are the SERVER time taken once at the start of the scan, not each machine's clock. Null when it cannot be read.
+    /// </summary>
+    public static async Task<DateTimeOffset?> ServerTimeAsync(global::Azure.Storage.Blobs.Specialized.BlobBaseClient blob, CancellationToken token)
+    {
+        try { return (await blob.GetPropertiesAsync(cancellationToken: token)).GetRawResponse().Headers.Date; }
+        catch (global::Azure.RequestFailedException) { return null; }
+    }
+
     internal static class Strings
     {
         public const string tagPrefix = "ghostd_";

@@ -218,7 +218,7 @@ public class Program
                     m.ParsedOption(c => ref c.RefreshInterval, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "refresh-interval",
                         description: "Deprecated, ignored (refresh is now the keepalive command)", isHidden: true));
                     m.ParsedOption(c => ref c.KeepAliveInterval, ParseTimeSpan, v => m.Option(c => ref v.Text, name: "keepalive-interval",
-                        description: "Interval after which a new ghost is first due for keep-alive", defaultValue: "3d"));
+                        description: "Accepted and unused since 2026-11-30 (no stored due time: the keepalive pass decides from keepalive_time)", defaultValue: "3d"));
                     m.Option(c => ref c.Runner, name: "runner", description: "Name of this scheduler/runner, recorded on the lock blob", defaultValue: Environment.MachineName);
                     m.ParsedOption(c => ref c.OnlyIfStale, v => (TimeSpan?)ParseTimeSpan(v), v => m.Option(c => ref v.Text, name: "only-if-stale",
                         description: "Skip when the last successful ghost pass is newer than this (e.g. 2h)"));

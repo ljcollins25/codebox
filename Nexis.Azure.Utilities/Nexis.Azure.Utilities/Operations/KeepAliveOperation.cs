@@ -25,6 +25,9 @@ public interface IGhostStore
 
     /// <summary>Set Tags (replaces all tags) if the blob is still the same ghost. False when that condition no longer holds.</summary>
     Task<bool> SetTagsAsync(GhostInfo ghost, IDictionary<string, string> tags, CancellationToken token);
+
+    /// <summary>The storage service's time, read once at the start of a pass (null: unavailable).</summary>
+    Task<DateTimeOffset?> ServerTimeAsync(CancellationToken token);
 }
 
 public sealed class AzureGhostStore(BlobContainerClient Container, string? Prefix, TransactionCounter Tx) : IGhostStore
@@ -33,8 +36,15 @@ public sealed class AzureGhostStore(BlobContainerClient Container, string? Prefi
     // are always true for a present tag, so they bring the tags we need back with each result at no extra call.
     private static readonly string StateOnly = $"\"{Strings.state}\" = 'ghost'";
 
+    // 2026-11-30: no keepalive_due any more (owner: each scanner decides from keepalive_time and its own interval)
     private static readonly string WithKeepAlive = StateOnly +
-        $" AND \"{Strings.block_prefix}\" >= '' AND \"{Strings.keepalive_due}\" >= '' AND \"{Strings.keepalive_time}\" >= ''";
+        $" AND \"{Strings.block_prefix}\" >= '' AND \"{Strings.keepalive_time}\" >= ''";
+
+    public Task<DateTimeOffset?> ServerTimeAsync(CancellationToken token)
+    {
+        Tx.Count("GetProperties");
+        return Helpers.ServerTimeAsync(Container.GetBlobClient(Prefix + KeepAlive.LockBlobName), token);
+    }
 
     public async Task<IReadOnlyList<GhostInfo>> FindGhostsAsync(CancellationToken token)
     {
@@ -224,7 +234,10 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
     private async Task<PassResult> WorkAsync(IGhostStore store, PassLease lease, CancellationToken ct)
     {
-        var now = Clock().UtcDateTime;
+        // owner 2026-11-30: ONE server time for the whole scan: it decides what is due and is the keepalive_time written on every blob renewed
+        var server = await store.ServerTimeAsync(ct);
+        if (server == null) Console.WriteLine("keepalive: the storage server time could not be read; using this machine's clock");
+        var now = (server ?? Clock()).UtcDateTime;
         var ghosts = await store.FindGhostsAsync(ct);
 
         // lastKeepAlive per ghost: the keep-alive tag, else the old refresh time (its last Put Block); unknown counts as too old
@@ -233,14 +246,11 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         int notDue = 0, legacy = 0;
         foreach (var g in ghosts)
         {
-            last[g.Name] = TryTime(g.Tags, Strings.keepalive_time) ?? TryTime(g.Tags, Strings.last_refresh_time);
-            var dueAt = TryTime(g.Tags, Strings.keepalive_due);
-            if (dueAt == null)
-            {
-                legacy++;
-                due.Add(g);
-            }
-            else if (dueAt < now)
+            // owner 2026-11-30: no stored due time; due = the last keep-alive is at least this scanner's interval older than the scan's server time
+            var lastTime = TryTime(g.Tags, Strings.keepalive_time) ?? TryTime(g.Tags, Strings.last_refresh_time);
+            last[g.Name] = lastTime;
+            if (!g.Tags.ContainsKey(Strings.keepalive_time)) legacy++;
+            if (lastTime == null || now - lastTime.Value >= KeepAliveInterval)
             {
                 due.Add(g);
             }
@@ -250,11 +260,10 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
             }
         }
 
-        due = due.OrderBy(g => TryTime(g.Tags, Strings.keepalive_due) ?? DateTime.MinValue).ThenBy(g => g.Name, StringComparer.Ordinal).ToList();
+        due = due.OrderBy(g => last[g.Name] ?? DateTime.MinValue).ThenBy(g => g.Name, StringComparer.Ordinal).ToList();
 
         int kept = 0, failed = 0, skipped = 0, tagsNotUpdated = 0;
         bool stopped = false;
-        var nextDue = now + KeepAliveInterval;
         for (int i = 0; i < due.Count && !stopped; i += BatchSize)
         {
             // Authoritative lease check before each batch of writes
@@ -305,8 +314,8 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
                             var tags = new Dictionary<string, string>(g.Tags)
                             {
                                 [Strings.keepalive_time] = now.ToString("o"),
-                                [Strings.keepalive_due] = nextDue.ToString("o"),
                             };
+                            tags.Remove(Strings.keepalive_due);   // the old due tag goes with the next write (2026-11-30)
                             if (await store.SetTagsAsync(g, tags, ct2)) break;
 
                             // A tag changed since the read (the write was refused, nothing was overwritten). Read again: still the same ghost -> write

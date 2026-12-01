@@ -64,6 +64,10 @@ public class KeepAliveTests
         }
 
         public int Writes => Puts.Count + TagWrites.Count;
+
+        /// <summary>The storage server's time (null: unreadable, the pass falls back to its clock).</summary>
+        public DateTimeOffset? ServerNow = KeepAliveTests.Now;
+        public Task<DateTimeOffset?> ServerTimeAsync(CancellationToken token) => Task.FromResult(ServerNow);
     }
 
     private sealed class FakeLockStore : ILockStore
@@ -263,7 +267,7 @@ public class KeepAliveTests
         id.Length.Should().Be(Prefix.Length + 5);
         id.StartsWith(Prefix, StringComparison.Ordinal).Should().BeFalse();
         var tags = store.TagWrites[0].Tags;
-        tags["ghostd_keepalive_due"].Should().Be((Now + TimeSpan.FromDays(3)).UtcDateTime.ToString("o"));
+        tags.Should().NotContainKey("ghostd_keepalive_due");   // 2026-11-30: no stored due time
         tags["ghostd_keepalive_time"].Should().Be(Now.UtcDateTime.ToString("o"));
         tags["ghostd_block_prefix"].Should().Be(Prefix);
         locks.Written.Should().NotBeNull();
@@ -277,7 +281,7 @@ public class KeepAliveTests
     public async Task Not_due_ghosts_are_not_touched()
     {
         var store = new FakeGhostStore(
-            Ghost("a", TimeSpan.FromDays(2), TimeSpan.FromDays(3)),
+            Ghost("a", TimeSpan.FromDays(2), TimeSpan.FromDays(2)),   // last 2 days ago: not due at 3 days
             Ghost("b", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)),
             Ghost("c", TimeSpan.FromDays(4), TimeSpan.FromDays(1)));
         var (op, _) = Make();
@@ -289,13 +293,13 @@ public class KeepAliveTests
     }
 
     [Fact]
-    public async Task Ghost_without_due_tag_is_treated_as_due_and_tagged()
+    public async Task Ghost_without_keepalive_time_is_judged_by_its_refresh_time_and_tagged()
     {
         var legacy = new GhostInfo("old.bin", new Dictionary<string, string>
         {
             ["ghostd_state"] = "ghost",
             ["ghostd_block_prefix"] = Prefix,
-            ["ghostd_refresh_time"] = (Now - TimeSpan.FromDays(2)).UtcDateTime.ToString("o"),
+            ["ghostd_refresh_time"] = (Now - TimeSpan.FromDays(4)).UtcDateTime.ToString("o"),
         });
         var store = new FakeGhostStore(legacy);
         var (op, console) = Make();
@@ -304,7 +308,7 @@ public class KeepAliveTests
 
         store.Puts.Should().HaveCount(1);
         store.TagWrites.Should().HaveCount(1);
-        store.TagWrites[0].Tags.Should().ContainKey("ghostd_keepalive_due").And.ContainKey("ghostd_keepalive_time");
+        store.TagWrites[0].Tags.Should().ContainKey("ghostd_keepalive_time").And.NotContainKey("ghostd_keepalive_due");
         console.Out.ToString().Should().Contain("legacy_tagged=1");
     }
 
@@ -384,7 +388,7 @@ public class KeepAliveTests
             Ghost("fresh", TimeSpan.FromDays(4), TimeSpan.FromDays(1)),
             Ghost("old", TimeSpan.FromDays(1), TimeSpan.FromDays(6.5)));
         var locks = new FakeLockStore();
-        var (op, console) = Make();
+        var (op, console) = Make(o => o.KeepAliveInterval = TimeSpan.FromDays(7));   // 2026-11-30: due comes from the time; a 7-day scanner leaves "old" untouched
 
         (await op.RunAsync(store, locks)).Should().Be(1);
 
@@ -619,5 +623,32 @@ public class KeepAliveTests
 
         store.Puts.Should().ContainSingle();
         console.Out.ToString().Should().Contain("kept_alive=1").And.Contain("tags_not_updated=1").And.Contain("failed=0").And.Contain("stale_over_6d=0");
+    }
+
+    [Fact]
+    public async Task One_server_time_from_the_start_of_the_scan_decides_due_and_is_written_on_every_blob()
+    {
+        var server = Now + TimeSpan.FromHours(2);   // the machine clock (Now) is 2 h behind the storage server
+        var store = new FakeGhostStore(
+            Ghost("a", null, TimeSpan.FromDays(3) - TimeSpan.FromHours(1)),   // 2 d 23 h by the machine clock, 3 d 1 h by the server's: due
+            Ghost("b", null, TimeSpan.FromDays(4)));
+        store.ServerNow = server;
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.TagWrites.Select(w => w.Name).Should().BeEquivalentTo("a", "b");
+        store.TagWrites.Select(w => w.Tags["ghostd_keepalive_time"]).Distinct().Should().Equal(server.UtcDateTime.ToString("o"));
+    }
+
+    [Fact]
+    public async Task An_old_due_tag_is_dropped_by_the_next_write()
+    {
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromDays(9), TimeSpan.FromDays(4)));   // due tag says "not before 9 days"; the time says due
+        var (op, _) = Make();
+
+        (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
+
+        store.Current["a"]!.Should().NotContainKey("ghostd_keepalive_due");
     }
 }
