@@ -313,6 +313,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 // ghosted (but expired), commit blocks with operation prefix
 
                 bool resumeStaged = false;
+                Timestamp stagedAt = default;
                 if (state == BlobState.active)
                 {
                     // no precommit needed
@@ -330,6 +331,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                             // transitioning with its blocks staged: finish it; clearing the block list again would discard them.
                             var staged = await blobClient.GetBlockListAsync(BlockListTypes.Uncommitted, cancellationToken: token);
                             resumeStaged = StagingComplete(readTags, staged.Value.UncommittedBlocks.Select(b => (b.Name, b.SizeLong)));
+                            if (resumeStaged) Timestamp.TryParseBlockIdPrefix(readTags[Strings.block_prefix], out stagedAt);
                         }
                         else
                         {
@@ -424,8 +426,9 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     .SetItem(Strings.block_prefix, resumeStaged ? readTags[Strings.block_prefix] : operationTimestamp.ToBlockIdPrefix())
                     .SetItem(Strings.size, resumeStaged ? readTags[Strings.size] : fileSize.ToString())
                     .SetItem(Strings.last_refresh_time, passTime)
-                    // Staging the blocks was the blob's last Put Block: the keep-alive clock starts now
-                    .SetItem(Strings.keepalive_time, passTime)
+                    // Staging the blocks was the blob's last Put Block: the keep-alive clock starts then (now, or when resuming, at the
+                    // staging time in the block prefix: an earlier pass put the blocks and they expire 7 days after that, not after this pass)
+                    .SetItem(Strings.keepalive_time, resumeStaged ? stagedAt : passTime)
                     .Remove(Strings.keepalive_due);   // owner 2026-11-30: no stored due time; the keep-alive pass decides from keepalive_time
 
                 // Blocks are left uncommitted intentionally so that blob is materialized on demand
@@ -592,7 +595,8 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     /// <summary>True when the uncommitted blocks under the tags' block_prefix are all there: their sizes add up to the tags' size (above 0).</summary>
     public static bool StagingComplete(IReadOnlyDictionary<string, string> tags, IEnumerable<(string Name, long Size)> uncommitted)
     {
-        if (!tags.TryGetValue(Strings.block_prefix, out var prefix) || string.IsNullOrEmpty(prefix)) return false;
+        // The staging time is read from the prefix (it starts the keep-alive clock of a finished blob): a prefix that does not parse means staging again
+        if (!tags.TryGetValue(Strings.block_prefix, out var prefix) || !Timestamp.TryParseBlockIdPrefix(prefix, out _)) return false;
         if (!tags.TryGetValue(Strings.size, out var sizeText) || !long.TryParse(sizeText, out var size) || size <= 0) return false;
         return uncommitted.Where(b => b.Name.StartsWith(prefix, StringComparison.Ordinal)).Sum(b => b.Size) == size;
     }
