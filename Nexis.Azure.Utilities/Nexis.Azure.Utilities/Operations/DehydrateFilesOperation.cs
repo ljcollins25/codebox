@@ -312,6 +312,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 // transitioning, stage blocks from snapshot
                 // ghosted (but expired), commit blocks with operation prefix
 
+                bool resumeStaged = false;
                 if (state == BlobState.active)
                 {
                     // no precommit needed
@@ -323,7 +324,14 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     if (snapshotId != null)
                     {
                         var snapshotExists = await blobClient.WithSnapshot(snapshotId).ExistsAsync(cancellationToken: token);
-                        if (!snapshotExists)
+                        if (snapshotExists)
+                        {
+                            // A pass that staged every block but was refused at the final tag write (or stopped right there) left the blob
+                            // transitioning with its blocks staged: finish it; clearing the block list again would discard them.
+                            var staged = await blobClient.GetBlockListAsync(BlockListTypes.Uncommitted, cancellationToken: token);
+                            resumeStaged = StagingComplete(readTags, staged.Value.UncommittedBlocks.Select(b => (b.Name, b.SizeLong)));
+                        }
+                        else
                         {
                             state = BlobState.ghost;
                             readTags = readTags.SetItem(Strings.block_prefix, readTags.GetValueOrDefault(Strings.block_prefix, ""));
@@ -347,6 +355,17 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 }
 
                 bool isEmphemeralSnapshot = false;
+                ImmutableDictionary<string, string> committedTags, tags;
+                BlockBlobClient snapshotClient = null!;
+                if (resumeStaged)
+                {
+                    // Blocks are staged under the tags' block_prefix and the blob's tags are exactly the ones read
+                    committedTags = readTags;
+                    fileSize = long.Parse(readTags[Strings.size]);
+                    operation = "finishing ghosting (blocks already staged)";
+                }
+                else
+                {
                 if (snapshotId == null)
                 {
                     var snapshot = await blobClient.CreateSnapshotAsync(conditions: conditions, cancellationToken: token);
@@ -358,11 +377,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 // Retain referenced snapshots
                 snapshotPolicy[snapshotId] = DateTime.MaxValue;
 
-                var snapshotClient = blobClient.WithSnapshot(snapshotId);
+                snapshotClient = blobClient.WithSnapshot(snapshotId);
                 var snapshotLength = await snapshotClient.GetPropertiesAsync(cancellationToken: token).ThenAsync(r => r.Value.ContentLength);
                 fileSize = snapshotLength;
 
-                var tags = RemoveCustomKeys(readTags, BlobState.transitioning)
+                tags = RemoveCustomKeys(readTags, BlobState.transitioning)
                     .SetItem(Strings.size, snapshotLength.ToString())
                     .SetItem(Strings.block_prefix, operationTimestamp.ToBlockIdPrefix())
                     .SetItem(Strings.snapshot, snapshotId);
@@ -398,9 +417,12 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     blocks.Add(blockName);
                 }
 
+                committedTags = tags;
+                }
+
                 tags = RemoveCustomKeys(readTags, BlobState.ghost)
-                    .SetItem(Strings.block_prefix, operationTimestamp.ToBlockIdPrefix())
-                    .SetItem(Strings.size, snapshotLength.ToString())
+                    .SetItem(Strings.block_prefix, resumeStaged ? readTags[Strings.block_prefix] : operationTimestamp.ToBlockIdPrefix())
+                    .SetItem(Strings.size, resumeStaged ? readTags[Strings.size] : fileSize.ToString())
                     .SetItem(Strings.last_refresh_time, passTime)
                     // Staging the blocks was the blob's last Put Block: the keep-alive clock starts now
                     .SetItem(Strings.keepalive_time, passTime)
@@ -410,9 +432,9 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
                 // 2026-11-30 (owner): the tag write only lands if every tag still has the value read at the start of this blob's pass, so a tag another
                 // writer changed meanwhile is never put back; refused (412) = the blob changed while ghosting, counted as changed, no retry (the next pass decides again)
-                var finalCondition = Helpers.ExactTagCondition(readTags) is { } exact
-                    ? (readTags.ContainsKey(Strings.last_access) ? exact : exact + " AND " + tagCondition)
-                    : tagCondition;
+                // The condition is on the tags the blob has NOW: those the clearing commit wrote (it replaces the whole tag set and drops every ghostd_ tag
+                // of the read), not the read tags. Those no longer match after the commit, which refused every blob that had a ghostd_ tag, on every pass.
+                var finalCondition = FinalTagCondition(committedTags);
                 Console.WriteLine($"{logPrefix}: Finalizing ghosting. Tag condition = \"{finalCondition}\"");
                 await blobClient.SetTagsAsync(tags, new BlobRequestConditions()
                 {
@@ -561,6 +583,18 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         var conditions = new BlobRequestConditions() { IfMatch = props.ETag };
         await HydrateBlobAsync(blobClient, tags.ToImmutableDictionary(), props.Metadata, conditions, token);
         return true;
+    }
+
+    /// <summary>The final tag write's condition: every tag the blob has now (the tags the clearing commit wrote) still has that value.</summary>
+    public static string FinalTagCondition(IEnumerable<KeyValuePair<string, string>> tagsNow)
+        => Helpers.ExactTagCondition(tagsNow) ?? $"{Strings.last_access} = null";
+
+    /// <summary>True when the uncommitted blocks under the tags' block_prefix are all there: their sizes add up to the tags' size (above 0).</summary>
+    public static bool StagingComplete(IReadOnlyDictionary<string, string> tags, IEnumerable<(string Name, long Size)> uncommitted)
+    {
+        if (!tags.TryGetValue(Strings.block_prefix, out var prefix) || string.IsNullOrEmpty(prefix)) return false;
+        if (!tags.TryGetValue(Strings.size, out var sizeText) || !long.TryParse(sizeText, out var size) || size <= 0) return false;
+        return uncommitted.Where(b => b.Name.StartsWith(prefix, StringComparison.Ordinal)).Sum(b => b.Size) == size;
     }
 
     public static class TagNames
