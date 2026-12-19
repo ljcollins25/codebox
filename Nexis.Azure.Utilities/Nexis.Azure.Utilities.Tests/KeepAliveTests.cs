@@ -164,7 +164,7 @@ public class KeepAliveTests
     public async Task Run_log_gets_a_start_line_and_an_end_line_with_the_counts()
     {
         var runLog = new FakeRunLog();
-        var counts = DehydrateOperation.SummaryCounts(200, 3, 0, 0, 70, 5, 2);
+        var counts = DehydrateOperation.SummaryCounts(200, 3, 0, 0, 70, 5, 2, 234_000_000_000, 7_000, 177_000_000_000, 4_096, 0);
 
         var exit = await PassRunner.RunAsync(new FakeLockStore(), LogOptions(runLog), "ghost", _ => { }, (_, _) => Task.FromResult(new PassResult(0, counts)), default);
 
@@ -186,6 +186,10 @@ public class KeepAliveTests
         end.GetProperty("exit").GetInt32().Should().Be(0);
         end.GetProperty("n").GetProperty("blobs").GetInt64().Should().Be(200);
         end.GetProperty("n").GetProperty("ghosted").GetInt64().Should().Be(3);
+        end.GetProperty("n").GetProperty("bytes_committed").GetInt64().Should().Be(234_000_000_000);
+        end.GetProperty("n").GetProperty("bytes_ghost").GetInt64().Should().Be(7_000);
+        end.GetProperty("n").GetProperty("bytes_ignored").GetInt64().Should().Be(177_000_000_000);
+        end.GetProperty("n").GetProperty("bytes_ghosted").GetInt64().Should().Be(4_096);
         end.GetRawText().Length.Should().BeLessThan(400, "an entry stays small");
     }
 
@@ -247,6 +251,46 @@ public class KeepAliveTests
         var counts = DehydrateOperation.SummaryCounts(10, 1, 2, 0, 3, 4, 5);
         Assert.All(counts.Keys, k => Assert.Matches("^[A-Za-z_][A-Za-z0-9_]*$", k));
         Assert.Equal("4", counts["not_block"]); Assert.Equal("5", counts["changed"]);
+    }
+
+    [Fact]
+    public void Dehydrate_pass_counts_carry_the_byte_totals_and_keep_the_old_names()
+    {
+        var counts = DehydrateOperation.SummaryCounts(10, 1, 2, 0, 3, 4, 5, 234_000_000_000, 7_000, 177_000_000_000, 4_096, 1_024);
+        Assert.All(counts.Keys, k => Assert.Matches("^[A-Za-z_][A-Za-z0-9_]*$", k));
+        Assert.Equal("234000000000", counts["bytes_committed"]);
+        Assert.Equal("7000", counts["bytes_ghost"]);
+        Assert.Equal("177000000000", counts["bytes_ignored"]);
+        Assert.Equal("4096", counts["bytes_ghosted"]);
+        Assert.Equal("1024", counts["bytes_hydrated"]);
+        Assert.Equal("10", counts["blobs"]); Assert.Equal("1", counts["ghosted"]); Assert.Equal("2", counts["hydrated"]);
+        Assert.Equal("3", counts["ignored"]); Assert.Equal("4", counts["not_block"]); Assert.Equal("5", counts["changed"]);
+    }
+
+    [Fact]
+    public void Ghost_size_tag_that_is_missing_or_unparsable_counts_zero()
+    {
+        DehydrateOperation.TagSize(new Dictionary<string, string> { ["ghostd_size"] = "123" }).Should().Be(123);
+        DehydrateOperation.TagSize(new Dictionary<string, string>()).Should().Be(0);
+        DehydrateOperation.TagSize(new Dictionary<string, string> { ["ghostd_size"] = "abc" }).Should().Be(0);
+        DehydrateOperation.TagSize(new Dictionary<string, string> { ["ghostd_size"] = "-5" }).Should().Be(0);
+        DehydrateOperation.TagSize(null).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Keepalive_pass_reports_bytes_ghost_in_the_lock_metadata_and_summary_and_a_ghost_without_size_counts_zero()
+    {
+        var noSize = Ghost("b", TimeSpan.FromHours(-1), TimeSpan.FromDays(5));
+        var tags = new Dictionary<string, string>(noSize.Tags);
+        tags.Remove("ghostd_size");
+        var store = new FakeGhostStore(Ghost("a", TimeSpan.FromHours(-1), TimeSpan.FromDays(5)), new GhostInfo("b", tags), Ghost("c", TimeSpan.FromDays(2), TimeSpan.FromDays(2)));
+        var locks = new FakeLockStore();
+        var (op, console) = Make();
+
+        (await op.RunAsync(store, locks)).Should().Be(0);
+
+        locks.Written!["bytes_ghost"].Should().Be("40");   // 20 + (no tag: 0) + 20
+        console.Out.ToString().Should().Contain("bytes_ghost=40");
     }
 
     [Fact]

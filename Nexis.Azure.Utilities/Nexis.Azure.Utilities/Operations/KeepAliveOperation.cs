@@ -243,6 +243,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         // lastKeepAlive per ghost: the keep-alive tag, else the old refresh time (its last Put Block); unknown counts as too old
         var last = new ConcurrentDictionary<string, DateTime?>();
         var due = new List<GhostInfo>();
+        long bytesGhost = ghosts.Sum(g => DehydrateOperation.TagSize(g.Tags));
         int notDue = 0, legacy = 0;
         foreach (var g in ghosts)
         {
@@ -353,7 +354,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var oldestText = lasts.Count == 0 ? "none" : oldest?.ToString("o") ?? "unknown";
         var ageText = oldest == null ? "unknown" : (now - oldest.Value).TotalDays.ToString("0.00") + "d";
         Console.WriteLine(
-            $"SUMMARY keepalive: ghosts={ghosts.Count} due={due.Count} kept_alive={kept} not_due={notDue} legacy_tagged={legacy} " +
+            $"SUMMARY keepalive: ghosts={ghosts.Count} bytes_ghost={bytesGhost} due={due.Count} kept_alive={kept} not_due={notDue} legacy_tagged={legacy} " +
             $"skipped={skipped} failed={failed} tags_not_updated={tagsNotUpdated} stale_over_6d={stale} oldest_last_keepalive={oldestText} oldest_age={ageText}" +
             (stopped ? " STOPPED_LEASE_LOST" : "") + (DryRun ? " DRY_RUN" : ""));
 
@@ -367,6 +368,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var counts = new Dictionary<string, string>
         {
             ["ghosts"] = ghosts.Count.ToString(),
+            ["bytes_ghost"] = bytesGhost.ToString(),
             ["kept_alive"] = kept.ToString(),
             ["failed"] = failed.ToString(),
             ["tags_not_updated"] = tagsNotUpdated.ToString(),

@@ -108,6 +108,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     private async Task<PassResult> RunPassAsync(PassLease lease)
     {
         int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0, ignored = 0, notBlock = 0, changed = 0;
+        long bytesCommitted = 0, bytesGhost = 0, bytesIgnored = 0, bytesGhosted = 0, bytesHydrated = 0;
         var stats = new Stats();
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
         // owner 2026-11-30: the times written into tags are the storage server's, read once at the start of the scan (a new ghost's
@@ -174,7 +175,13 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 snapshotPolicy[retainedSnapshot] = DateTime.MaxValue;
             }
 
+            // Byte totals over everything the listing returned (ignored prefixes and non-block blobs included); a ghost's committed length is 0, its data size is the ghostd_size tag.
+            var listedLength = blob.Properties.ContentLength ?? 0;
+            Interlocked.Add(ref bytesCommitted, listedLength);
+            if (state == BlobState.ghost) Interlocked.Add(ref bytesGhost, TagSize(readTags));
+
             var candidate = ignoreRules.Classify(path, blob.Properties.BlobType, prefix);
+            if (candidate == GhostCandidate.Ignored) Interlocked.Add(ref bytesIgnored, listedLength);
             if (candidate == GhostCandidate.IgnoreFile) return;
             if (candidate == GhostCandidate.NotBlock)
             {
@@ -352,6 +359,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     {
                         operation = "hydrating file";
                         Interlocked.Increment(ref hydrated);
+                        Interlocked.Add(ref bytesHydrated, TagSize(readTags));
                         return;
                     }
                 }
@@ -444,6 +452,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     TagConditions = finalCondition
                 }, cancellationToken: token);
                 Interlocked.Increment(ref ghosted);
+                Interlocked.Add(ref bytesGhosted, fileSize);
 
                 if (isEmphemeralSnapshot)
                 {
@@ -496,13 +505,13 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             Console.WriteLine("ERRORS ghost: " + string.Join(" ", errorKinds.OrderBy(e => e.Key).Select(e => $"{e.Key}={e.Value}")));
         }
 
-        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock} changed={changed}");
-        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, SummaryCounts(stats.BlobCount, ghosted, hydrated, failures, ignored, notBlock, changed));
+        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock} changed={changed} bytes_committed={bytesCommitted} bytes_ghost={bytesGhost} bytes_ignored={bytesIgnored} bytes_ghosted={bytesGhosted} bytes_hydrated={bytesHydrated}");
+        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, SummaryCounts(stats.BlobCount, ghosted, hydrated, failures, ignored, notBlock, changed, bytesCommitted, bytesGhost, bytesIgnored, bytesGhosted, bytesHydrated));
     }
 
     /// <summary>The counts a successful pass writes into the lock blob's metadata. Metadata names must be C# identifiers:
     /// "not-block" made that write fail (400 InvalidMetadata) on every successful pass, so last_success was never recorded.</summary>
-    public static Dictionary<string, string> SummaryCounts(long blobs, int ghosted, int hydrated, int failures, int ignored, int notBlock, int changed) => new()
+    public static Dictionary<string, string> SummaryCounts(long blobs, int ghosted, int hydrated, int failures, int ignored, int notBlock, int changed, long bytesCommitted = 0, long bytesGhost = 0, long bytesIgnored = 0, long bytesGhosted = 0, long bytesHydrated = 0) => new()
     {
         ["blobs"] = blobs.ToString(),
         ["ghosted"] = ghosted.ToString(),
@@ -511,7 +520,16 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         ["ignored"] = ignored.ToString(),
         ["not_block"] = notBlock.ToString(),
         ["changed"] = changed.ToString(),
+        ["bytes_committed"] = bytesCommitted.ToString(),
+        ["bytes_ghost"] = bytesGhost.ToString(),
+        ["bytes_ignored"] = bytesIgnored.ToString(),
+        ["bytes_ghosted"] = bytesGhosted.ToString(),
+        ["bytes_hydrated"] = bytesHydrated.ToString(),
     };
+
+    /// <summary>The ghostd_size tag as bytes; a missing, unparsable or negative value counts 0 (tags are strictly a metadata thing: never a failure).</summary>
+    public static long TagSize(IReadOnlyDictionary<string, string>? tags) =>
+        tags != null && tags.TryGetValue(Strings.size, out var text) && long.TryParse(text, out var size) && size > 0 ? size : 0;
 
     private async Task<GhostIgnoreRules> ReadIgnoreRulesAsync(BlobContainerClient container, string? prefix)
     {
