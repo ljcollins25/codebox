@@ -25,7 +25,8 @@ internal static class DualShare
     /// --no-register: the name is already registered (by whoever holds the admin tokens); connect with this name's own credentials only.
     /// Never touches an admin token (not the env, not the secret store). A lane without its credentials is skipped with one line.
     ///   chisel: TBUS_CHISEL_USER, TBUS_CHISEL_PASSWORD, TBUS_CHISEL_PORT (the port from the register reply; chisel's per-name auth is limited to it)
-    ///   pipe:   TBUS_PIPE_NAME_TOKEN + the pipe bus URL (TUNNEL_PIPE_URL / --pipe-url)
+    ///   pipe:   TUNNEL_PIPE_PROVIDER_TOKEN (alias TBUS_PIPE_NAME_TOKEN) + the pipe bus URL (TUNNEL_PIPE_URL / --pipe-url); environment only.
+    ///           A refused token (401 / close 4001) ends the share with a "token refused" line and a non-zero exit: it never registers again.
     /// </summary>
     public static async Task<int> RunNoRegisterAsync(Host host, AppConfig config, Credentials creds, Log log, IReadOnlyList<ShareSpec> specs,
         string? mode, string? pipeUrl, CancellationToken ct)
@@ -36,10 +37,11 @@ internal static class DualShare
         string? E(string k) { var v = host.GetEnv(k); return string.IsNullOrWhiteSpace(v) ? null : v.Trim(); }
         var wantChisel = mode is null or "both" or "chisel"; var wantPipe = mode is null or "both" or "pipe";
         var cUser = E("TBUS_CHISEL_USER"); var cPass = E("TBUS_CHISEL_PASSWORD"); var cPortText = E("TBUS_CHISEL_PORT");
-        var pTok = E("TBUS_PIPE_NAME_TOKEN");
+        var pTok = E("TUNNEL_PIPE_PROVIDER_TOKEN") ?? E("TBUS_PIPE_NAME_TOKEN");
         var pipeBase = config.IsPipe ? config.Bus : config.PipeBus;
         if (cPass != null) Log.Register(cPass);
         if (pTok != null) Log.Register(pTok);
+        if (E("TBUS_PIPE_NAME_TOKEN") is { } legacy) Log.Register(legacy);
 
         var lanes = new List<(string lane, AppConfig cfg, Registration reg)>();
         if (wantChisel)
@@ -56,12 +58,12 @@ internal static class DualShare
         if (wantPipe)
         {
             var miss = new List<string>();
-            if (pTok == null) miss.Add("TBUS_PIPE_NAME_TOKEN");
+            if (pTok == null) miss.Add("TUNNEL_PIPE_PROVIDER_TOKEN");
             if (string.IsNullOrEmpty(pipeBase)) miss.Add("TUNNEL_PIPE_URL");
             if (miss.Count == 0) lanes.Add(("pipe", new AppConfig { Bus = pipeBase!.TrimEnd('/'), Domain = config.Domain, Kind = "pipe", PipeBus = pipeBase, Cutover = config.Cutover }, new Registration(spec.Name, 0, "", "", pTok, "/_bus/ws/" + spec.Name)));
             else { var msg = "--no-register: pipe lane skipped, missing " + string.Join(", ", miss); if (mode == "pipe") throw new UserError(msg); log.Info(msg); }
         }
-        if (lanes.Count == 0) throw new UserError("--no-register: no lane has its per-name credentials. Chisel: TBUS_CHISEL_USER, TBUS_CHISEL_PASSWORD, TBUS_CHISEL_PORT. Pipe: TBUS_PIPE_NAME_TOKEN and TUNNEL_PIPE_URL.");
+        if (lanes.Count == 0) throw new UserError("--no-register: no lane has its per-name credentials. Chisel: TBUS_CHISEL_USER, TBUS_CHISEL_PASSWORD, TBUS_CHISEL_PORT. Pipe: TUNNEL_PIPE_PROVIDER_TOKEN (or TBUS_PIPE_NAME_TOKEN) and TUNNEL_PIPE_URL.");
 
         var codes = new int[lanes.Count];
         var tasks = new List<Task>();

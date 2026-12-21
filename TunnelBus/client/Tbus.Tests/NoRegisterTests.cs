@@ -150,4 +150,60 @@ public class NoRegisterTests
         using var t = new TestEnv(); DropAdmin(t);
         Assert.NotEqual(0, await t.Run(default, "share", "web=3000", "api=3001", "--no-register"));
     }
+
+    [Fact]
+    public async Task Provider_token_variable_alone_connects_and_never_registers_polls_or_deletes()
+    {
+        using var t = new TestEnv(); using var p = new FakePipeBus();
+        p.Tokens["vs-1"] = "pb_provider_SECRET";
+        DropAdmin(t); t.Env.Remove("TBUS_PIPE_NAME_TOKEN");
+        t.Env["TUNNEL_PIPE_URL"] = p.Url; t.Env["TUNNEL_PIPE_PROVIDER_TOKEN"] = "pb_provider_SECRET";
+        var port = t.StartEcho();
+        var (task, cts) = Start(t, "share", $"127.0.0.1:{port}", "--name", "vs-1", "--bus", "pipe", "--no-register");
+        await TestEnv.WaitFor(() => p.IsConnected("vs-1"), "pipe connected with the provider token");
+        await Task.Delay(1500); // longer than the test host's registry poll interval: a polling client would have called /_api
+        Assert.DoesNotContain(p.SeenAuthHeaders, h => h.StartsWith("/_api"));
+        cts.Cancel(); Assert.Equal(0, await task.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.True(p.Has("vs-1"));                                   // not unregistered
+        AssertNoAdmin(t, p);
+        Assert.DoesNotContain("pb_provider_SECRET", t.AllOutput);
+    }
+
+    [Fact]
+    public async Task A_refused_provider_token_exits_non_zero_with_token_refused_and_does_not_register()
+    {
+        using var t = new TestEnv(); using var p = new FakePipeBus();
+        p.Tokens["vs-1"] = "pb_current";
+        t.Env["TUNNEL_PIPE_ADMIN_TOKEN"] = FakePipeBus.Admin;           // present on purpose: it must not be used to register again
+        t.Env["TUNNEL_PIPE_URL"] = p.Url; t.Env["TUNNEL_PIPE_PROVIDER_TOKEN"] = "pb_stale_SECRET";
+        var port = t.StartEcho();
+        var (task, cts) = Start(t, "share", $"127.0.0.1:{port}", "--name", "vs-1", "--bus", "pipe", "--no-register");
+        var code = await task.WaitAsync(TimeSpan.FromSeconds(15));      // it ends by itself: no retry loop on a refused token
+        Assert.NotEqual(0, code);
+        Assert.Contains("token refused", t.AllOutput);
+        Assert.Single(p.SocketAuthFailures);                            // tried once, not again
+        Assert.DoesNotContain(p.SeenAuthHeaders, h => h.StartsWith("/_api"));
+        Assert.Equal("pb_current", p.Tokens["vs-1"]);                   // never re-registered
+        Assert.DoesNotContain("pb_stale_SECRET", t.AllOutput);
+        cts.Cancel();
+    }
+
+    [Fact]
+    public async Task A_provider_reconnects_with_backoff_after_the_pipe_goes_away_and_never_registers()
+    {
+        using var t = new TestEnv(); using var p = new FakePipeBus();
+        p.Tokens["vs-1"] = "pb_provider_SECRET";
+        DropAdmin(t);
+        t.Env["TUNNEL_PIPE_URL"] = p.Url; t.Env["TUNNEL_PIPE_PROVIDER_TOKEN"] = "pb_provider_SECRET";
+        var port = t.StartEcho();
+        p.Down = true;                                                  // 503 on the socket: not an auth failure, so it retries
+        var (task, cts) = Start(t, "share", $"127.0.0.1:{port}", "--name", "vs-1", "--bus", "pipe", "--no-register");
+        await TestEnv.WaitFor(() => t.AllOutput.Contains("retrying in"), "a retry after the 503");
+        Assert.False(p.IsConnected("vs-1"));
+        p.Down = false;
+        await TestEnv.WaitFor(() => p.IsConnected("vs-1"), "the provider connects once the pipe is back");
+        Assert.DoesNotContain("token refused", t.AllOutput);
+        Assert.DoesNotContain(p.SeenAuthHeaders, h => h.StartsWith("/_api"));
+        cts.Cancel(); Assert.Equal(0, await task.WaitAsync(TimeSpan.FromSeconds(15)));
+    }
 }

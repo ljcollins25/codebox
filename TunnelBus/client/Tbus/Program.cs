@@ -25,7 +25,8 @@ internal static class App
                                                  --no-register: the name is already registered; do not register or unregister, and
                                                  never read an admin token. Connect with the name's own credentials:
                                                    chisel lane: TBUS_CHISEL_USER, TBUS_CHISEL_PASSWORD, TBUS_CHISEL_PORT
-                                                   pipe lane:   TBUS_PIPE_NAME_TOKEN, TUNNEL_PIPE_URL
+                                                   pipe lane:   TUNNEL_PIPE_PROVIDER_TOKEN (or TBUS_PIPE_NAME_TOKEN), TUNNEL_PIPE_URL (environment only);
+                                                                a refused token exits non-zero with a 'token refused' line
                                                  A lane without its credentials is skipped; with neither, tbus exits non-zero.
 
                                                  The description (max 200 chars), label (60), kind (hexad, app, vscode, ...)

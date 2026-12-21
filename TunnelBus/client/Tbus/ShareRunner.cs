@@ -12,6 +12,7 @@ namespace Tbus;
 internal sealed class ShareRunner(Host host, AppConfig config, Credentials creds, Log log, BusClient? bus, ShareMeta? meta = null, string lane = "", IReadOnlyDictionary<string, string>? accessOverride = null, Registration? fixedReg = null)
 {
     private string Tag(string name) => lane == "" ? $"[{name}]" : $"[{lane}:{name}]";
+    private bool _tokenRefused;
     public static string StopMarker(Host host, string name) => Path.Combine(host.Home, "stop", name);
 
     public async Task<int> RunAsync(IReadOnlyList<ShareSpec> specs, CancellationToken ct)
@@ -32,7 +33,7 @@ internal sealed class ShareRunner(Host host, AppConfig config, Credentials creds
             catch (Exception e) { log.Error($"{Tag(s.Name)} could not unregister: {e.Message}"); }
         }
         foreach (var s in specs) { try { File.Delete(StopMarker(host, s.Name)); } catch (IOException) { } }
-        return 0;
+        return _tokenRefused ? 2 : 0;
     }
 
     private async Task RunShare(ShareSpec s, IReadOnlyDictionary<string, string> access, CancellationToken ct)
@@ -134,6 +135,7 @@ internal sealed class ShareRunner(Host host, AppConfig config, Credentials creds
                 if (done == conn)
                 {
                     try { await conn.ConfigureAwait(false); log.Info($"{tag} connection closed"); }
+                    catch (PipeAuthException e) when (fixedReg != null) { log.Error($"{tag} token refused: {e.Message}; not registering again, exiting"); _tokenRefused = true; return true; } // a per-name token cannot register: the holder of the admin credential must hand out a new one
                     catch (PipeAuthException e) { log.Info($"{tag} {e.Message}; registering again"); }
                     return false;
                 }
