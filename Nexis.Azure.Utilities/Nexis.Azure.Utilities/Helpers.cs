@@ -191,7 +191,7 @@ public static class Helpers
     public static async Task<DateTimeOffset?> ServerTimeAsync(global::Azure.Storage.Blobs.Specialized.BlobBaseClient blob, CancellationToken token)
     {
         try { return (await blob.GetPropertiesAsync(cancellationToken: token)).GetRawResponse().Headers.Date; }
-        catch (global::Azure.RequestFailedException) { return null; }
+        catch (global::Azure.RequestFailedException e) { return e.GetRawResponse()?.Headers.Date; }   // a refusal (404 before the first pass) has the server's time too
     }
 
     internal static class Strings

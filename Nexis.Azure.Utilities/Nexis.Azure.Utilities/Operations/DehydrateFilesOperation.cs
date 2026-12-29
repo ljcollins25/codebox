@@ -56,10 +56,16 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     public const string LockBlobName = "nexis/locks/ghost.lock";
 
-    public Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
+    /// <summary>Unset: the storage server's clock, read when the run starts.</summary>
+    public Func<DateTimeOffset>? Clock;
+
+    private Func<DateTimeOffset> clock = () => DateTimeOffset.UtcNow;
 
     // Set to zero to force staging of active blobs
-    public required DateTimeOffset Expiry = ParsePastDateTimeOffset("1h");
+    public required PastTime Expiry = PastTime.Parse("1h");
+
+    // Expiry counted from the clock once, at the start of the pass
+    private DateTimeOffset cutoff;
 
     public record Stats
     {
@@ -96,7 +102,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         var container = GetTargetContainerAndPrefix(out var lockPrefix);
         var tx = new TransactionCounter();
         var locks = new AzureLockStore(container.GetBlockBlobClient(lockPrefix + LockBlobName), tx);
-        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = Clock, RunLog = DryRun ? null : new AzureRunLog(container, lockPrefix, tx, Clock) };
+        // owner 2026-12-28: every "now" of a run is the storage server's time, carried on by a stopwatch
+        var server = Clock == null ? await ServerClock.ReadAsync(container.GetBlobClient(lockPrefix + LockBlobName), token) : null;
+        if (Clock == null && server == null) Console.WriteLine("dehydrate: the storage server time could not be read; using this machine's clock");
+        clock = Clock ?? (server != null ? () => server.Now : () => DateTimeOffset.UtcNow);
+        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = clock, RunLog = DryRun ? null : new AzureRunLog(container, lockPrefix, tx, clock) };
         if (RefreshInterval != null)
         {
             Console.WriteLine("dehydrate: --refresh-interval is deprecated and ignored; keep-alive is the separate 'keepalive' command");
@@ -113,9 +123,9 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
         // owner 2026-11-30: the times written into tags are the storage server's, read once at the start of the scan (a new ghost's
         // keepalive_time is this, a little before its blocks were staged: it comes due a little early, never late)
-        var serverTime = await Helpers.ServerTimeAsync(targetBlobContainer.GetBlobClient(prefix + LockBlobName), token);
-        if (serverTime == null) Console.WriteLine("dehydrate: the storage server time could not be read; using this machine's clock");
-        Timestamp passTime = (serverTime ?? Clock()).UtcDateTime;
+        var passStart = clock();
+        Timestamp passTime = passStart.UtcDateTime;
+        cutoff = Expiry.At(passStart);
 
         var fileContainer = GetTargetContainerAndPrefix(out var filePrefix, DirectoryUri).FluidSelect(c => DirectoryUri == null ? null : c);
 
@@ -236,7 +246,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     operation = "under dehydration threshold";
                     return;
                 }
-                else if (state == BlobState.active && (blob.Properties.ContentLength == 0 || blob.Properties.LastModified > Expiry))
+                else if (state == BlobState.active && (blob.Properties.ContentLength == 0 || blob.Properties.LastModified > cutoff))
                 {
                     // Blob is committed and has zero length or was modified recently
                     // Leave active for now
@@ -270,7 +280,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 string tagCondition;
                 if (readTags.TryGetValue(Strings.last_access, out var lastTouch))
                 {
-                    if (Timestamp.Parse(lastTouch) > Expiry)
+                    if (Timestamp.Parse(lastTouch) > cutoff)
                     {
                         operation = "recently touched";
                         return;
@@ -682,7 +692,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     }
 
                     // Snapshot policy supercedes this check (namely for ephemeral staging snapshots and snapshots still referenced by base blob)
-                    if (blobItem.Properties.LastModified > Expiry)
+                    if (blobItem.Properties.LastModified > cutoff)
                     {
                         operation = "skipped due to last modified time";
                         return;

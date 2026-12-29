@@ -182,7 +182,8 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
     public static readonly TimeSpan RunnerSilentAfter = TimeSpan.FromDays(3);
 
-    public Func<DateTimeOffset> Clock = () => DateTimeOffset.UtcNow;
+    /// <summary>Unset: the storage server's clock, read when the run starts (the machine's when it cannot be read).</summary>
+    public Func<DateTimeOffset>? Clock;
 
     public TimeSpan RenewEvery = PassLease.DefaultRenewEvery;
     private IRunLog? runLog;
@@ -194,6 +195,8 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         var ghosts = new AzureGhostStore(container, prefix, tx);
         // One lock per container; when the URI carries a prefix, the lock lives inside that prefix
         var locks = new AzureLockStore(container.GetBlockBlobClient(prefix + KeepAlive.LockBlobName), tx);
+        // owner 2026-12-28: every "now" of a run is the storage server's time, carried on by a stopwatch
+        if (Clock == null && await ServerClock.ReadAsync(container.GetBlobClient(prefix + KeepAlive.LockBlobName), token) is { } server) Clock = () => server.Now;
         try
         {
             return await RunAsync(ghosts, locks, DryRun ? null : new AzureRunLog(container, prefix, tx, Clock));
@@ -227,7 +230,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
 
     private Task<int> RunPassAsync(IGhostStore ghostStore, ILockStore lockStore)
     {
-        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, RenewEvery = RenewEvery, Clock = Clock, RunLog = runLog };
+        var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, RenewEvery = RenewEvery, Clock = Clock ?? (() => DateTimeOffset.UtcNow), RunLog = runLog };
         return PassRunner.RunAsync(lockStore, options, "keepalive", Console.WriteLine,
             (lease, ct) => WorkAsync(ghostStore, lease, ct), token);
     }
@@ -237,7 +240,7 @@ public class KeepAliveOperation(IConsole Console, CancellationToken token) : Dri
         // owner 2026-11-30: ONE server time for the whole scan: it decides what is due and is the keepalive_time written on every blob renewed
         var server = await store.ServerTimeAsync(ct);
         if (server == null) Console.WriteLine("keepalive: the storage server time could not be read; using this machine's clock");
-        var now = (server ?? Clock()).UtcDateTime;
+        var now = (server ?? Clock?.Invoke() ?? DateTimeOffset.UtcNow).UtcDateTime;
         var ghosts = await store.FindGhostsAsync(ct);
 
         // lastKeepAlive per ghost: the keep-alive tag, else the old refresh time (its last Put Block); unknown counts as too old

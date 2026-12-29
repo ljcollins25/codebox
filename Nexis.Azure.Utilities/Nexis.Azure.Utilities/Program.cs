@@ -207,7 +207,7 @@ public class Program
                     var result = new DehydrateOperation(m.Console, cts.Token)
                     {
                         Uri = m.Option(c => ref c.Uri, name: "uri", description: "Container sas uri", required: true, aliases: ["container-uri"]),
-                        Expiry = m.ParsedOption(c => ref c.Expiry, ParsePastDateTimeOffset, v => m.Option(c => ref v.Text, name: "expiry", description: "Expiry value (e.g. 1h, 2d)",
+                        Expiry = m.ParsedOption(c => ref c.Expiry, PastTime.Parse, v => m.Option(c => ref v.Text, name: "expiry", description: "Expiry value (e.g. 1h, 2d)",
                             defaultValue: "1h", required: true)),
                     };
 
