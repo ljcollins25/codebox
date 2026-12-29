@@ -13,6 +13,8 @@ internal static class Cli
 
           --what-if       report only; writes nothing except the hash cache
           --compare <folder>  report what this second folder (another drive, say) shares with the first; changes nothing
+          --link-to <folder>  with --compare: first half of copying the first folder into this one, on the second drive;
+                          what that drive already has is hard-linked, then robocopy (command is printed) copies the rest
           --sample-from N files of at least N are matched by samples, not read whole (default 16M)
           --full          read every candidate whole
           --min-size N    ignore files smaller than N bytes (suffix K, M, G allowed; default 64K)
@@ -33,6 +35,16 @@ internal static class Cli
             if (ex.Message.Length > 0) stderr.WriteLine($"fsdedup: {ex.Message}");
             stderr.WriteLine(Usage);
             return ex.Message.Length == 0 ? 0 : 2;
+        }
+
+        if (options.LinkTo is not null)
+        {
+            LinkReport l;
+            try { l = new Linker(options, stderr).Run(); }
+            catch (Exception ex) when (ex is DirectoryNotFoundException or ArgumentException) { stderr.WriteLine($"fsdedup: {ex.Message}"); return 2; }
+            if (options.Json) stdout.WriteLine(JsonSerializer.Serialize(l, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+            else PrintLinks(l, options, stdout);
+            return l.Errors.Count + l.Compare.Errors.Count > 0 ? 1 : 0;
         }
 
         if (options.CompareWith is not null)
@@ -62,7 +74,7 @@ internal static class Cli
 
     private static DedupOptions Parse(string[] args)
     {
-        string? folder = null;
+        string? folder = null; bool whatIf = false;
         var o = new DedupOptions { Root = "" };
         for (int i = 0; i < args.Length; i++)
         {
@@ -70,7 +82,7 @@ internal static class Cli
             string Value() => ++i < args.Length ? args[i] : throw new ArgumentException($"{a} needs a value");
             switch (a.ToLowerInvariant())
             {
-                case "--what-if": case "-whatif": o.WhatIf = true; break;
+                case "--what-if": case "-whatif": o.WhatIf = whatIf = true; break;
                 case "--verbose": o.Verbose = true; break;
                 case "--json": o.Json = true; break;
                 case "--min-size": o.MinSize = ParseSize(Value()); break;
@@ -78,6 +90,7 @@ internal static class Cli
                     o.Threads = int.TryParse(Value(), out var t) && t > 0 ? t : throw new ArgumentException("--threads needs a positive number");
                     break;
                 case "--compare": o.CompareWith = Value(); o.WhatIf = true; break;
+                case "--link-to": o.LinkTo = Value(); break;
                 case "--sample-from": o.SampleFrom = ParseSize(Value()); break;
                 case "--full": o.SampleFrom = 0; break;
                 case "--cache": o.CachePath = Value(); break;
@@ -95,6 +108,11 @@ internal static class Cli
         }
         if (folder is null) throw new ArgumentException("a folder is required");
         o.Root = folder;
+        if (o.LinkTo is not null)
+        {
+            if (o.CompareWith is null) throw new ArgumentException("--link-to needs --compare <the drive to look on>");
+            o.WhatIf = whatIf;
+        }
         return o;
     }
 
@@ -115,6 +133,21 @@ internal static class Cli
         >= 1L << 10 => $"{n / (double)(1L << 10):F1} KB",
         _ => $"{n} B",
     };
+
+    private static void PrintLinks(LinkReport l, DedupOptions o, TextWriter w)
+    {
+        PrintCompare(l.Compare, o, w);
+        w.WriteLine();
+        w.WriteLine($"{(l.WhatIf ? "what-if: would link" : "linked")} {l.Linked} files into {l.Target}: {Bytes(l.LinkedBytes)} that need no copy");
+        if (l.AlreadyThere > 0) w.WriteLine($"   already there: {l.AlreadyThere}");
+        if (l.Different > 0) w.WriteLine($"   looked the same but differ, left to copy: {l.Different}");
+        if (l.StreamsDiffer > 0) w.WriteLine($"   named streams differ, left to copy: {l.StreamsDiffer}");
+        if (l.OtherDate > 0) w.WriteLine($"   show the date of the file they are linked to: {l.OtherDate}");
+        foreach (var e in l.Errors) w.WriteLine($"error: {e}");
+        w.WriteLine($"still to copy: about {Bytes(l.LeftToCopyBytes)}; free on the target: {Bytes(l.TargetFreeBytes)}{(l.LeftToCopyBytes > l.TargetFreeBytes ? "  NOT ENOUGH" : "")}");
+        w.WriteLine("copy the rest with (keep /XC /XN /XO: without them robocopy writes into the linked files):");
+        w.WriteLine("  " + l.Robocopy);
+    }
 
     private static void PrintCompare(CompareReport c, DedupOptions o, TextWriter w)
     {

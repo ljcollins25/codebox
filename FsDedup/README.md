@@ -13,6 +13,7 @@ fsdedup <folder> [--what-if] [--min-size N] [--threads N] [--cache path] [--verb
 | --- | --- |
 | `--what-if` | Report the groups, the files that would be replaced and the bytes that would be freed. Writes nothing except the hash cache. |
 | `--compare <folder>` | Report what a second folder, usually on another drive, has in common with the first, by drive and by folder. Never changes a file; writes no cache unless `--cache` names one. |
+| `--link-to <folder>` | With `--compare`: hard-link into this folder (on the second drive) what that drive already has, then print the robocopy command for the rest. See below. |
 | `--sample-from N` | Files of at least N bytes are matched by samples instead of being read whole. Default 16 MB. |
 | `--full` | Read every candidate whole. |
 | `--min-size N` | Ignore files smaller than N bytes (`64K`, `1M`, `2G` allowed). Default 64 KB; never below one cluster. |
@@ -83,6 +84,20 @@ Microsoft documents 1,023 additional links on NTFS (1,024 names total). ReFS sup
 publishes no ReFS-specific maximum. FsDedup conservatively splits at 1,024 total names and also responds to the
 filesystem's too-many-links error by selecting the next duplicate as a new original. Hard-link mode counts the full
 logical size of each replaced file as freed; actual free-space readings may lag on ReFS.
+
+## Two drives
+
+```
+fsdedup E:\ --compare D:\                                 what do the two have in common?
+fsdedup E:\ --compare D:\ --link-to D:\FromE --what-if    what would be linked, what is left to copy, is there room?
+fsdedup E:\ --compare D:\ --link-to D:\FromE              link, then print the robocopy command
+```
+
+This puts a whole copy of E: into `D:\FromE` without storing again what D: already holds. A hard link is made only after
+every byte of the two files was compared. Nothing that exists is changed on either drive, and the same command can be run
+again after an interruption. The printed robocopy command copies the rest; keep its `/XC /XN /XO`: without them robocopy
+overwrites a linked file whose date differs, and with it every other name of that file. A linked file shows the date and
+permissions of the file it is linked to. Copies that exist only inside E: are all copied; `--mode hardlink` on D: joins them.
 
 ## Limits and observed behaviour
 

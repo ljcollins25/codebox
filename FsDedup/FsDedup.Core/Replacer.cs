@@ -184,8 +184,7 @@ public sealed class Replacer(IDedupStrategy strategy, VolumeInfo volume, Journal
             return SkipReason.HardLinkAttributesMismatch;
         return null;    }
 
-    private static bool SameBytes
-(SafeFileHandle a, string tempPath, long size)
+    internal static bool SameBytes(SafeFileHandle a, string tempPath, long size)
     {
         using var b = Native.OpenRead(tempPath, FileShare.Read);
         if (RandomAccess.GetLength(a) != size || RandomAccess.GetLength(b) != size) return false;

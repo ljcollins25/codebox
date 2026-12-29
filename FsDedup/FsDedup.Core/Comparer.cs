@@ -38,6 +38,11 @@ public sealed class CompareReport
 /// <summary>Compares two folders, on one drive or two. Opens files only for reading; writes nothing but a cache the caller asks for.</summary>
 public sealed class Comparer(DedupOptions options, TextWriter? log = null)
 {
+    /// <summary>Contents that exist on both sides: the files of A and those of B.</summary>
+    public List<(List<FileEntry> A, List<FileEntry> B)> OnBoth { get; } = [];
+    /// <summary>Every name of a file of A that has more than one.</summary>
+    public Dictionary<FileEntry, List<string>> OtherNames { get; } = [];
+
     public CompareReport Run(CancellationToken cancel = default)
     {
         if (!options.WhatIf) throw new ArgumentException("comparing two folders only reports");
@@ -55,6 +60,8 @@ public sealed class Comparer(DedupOptions options, TextWriter? log = null)
             log?.WriteLine($"{roots[i]}: {sides[i].Count} files listed");
         });
         var ids = new HashSet<(ulong, UInt128)>();
+        foreach (var g in sides[0].Where(f => f.Id.Links > 1).GroupBy(f => (f.Id.VolumeSerial, f.Id.FileId)).Where(g => g.Count() > 1))
+            OtherNames[g.First()] = g.Skip(1).Select(f => f.Path).ToList();
         for (int i = 0; i < 2; i++)
         {
             sides[i] = sides[i].Where(f => ids.Add((f.Id.VolumeSerial, f.Id.FileId))).ToList();
@@ -74,6 +81,7 @@ public sealed class Comparer(DedupOptions options, TextWriter? log = null)
         {
             var a = g.Where(f => !onB.Contains(f)).ToList(); var b = g.Where(onB.Contains).ToList();
             foreach (var f in a.Skip(1).Concat(b.Skip(1))) extra.Add(f);
+            if (a.Count > 0 && b.Count > 0) OnBoth.Add((a, b));
             if (a.Count > 0 && b.Count > 0) foreach (var f in g) shared.Add(f);
             duplicated += g.Key.Size * (g.Count() - 1);
             var sampled = g.First().Sample is not null; if (sampled) { report.SampledGroups++; report.SampledBytes += g.Key.Size * (g.Count() - 1); }

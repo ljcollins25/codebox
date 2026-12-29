@@ -17,6 +17,9 @@ public sealed class DedupOptions
     /// <summary>A second folder, usually another drive: report what the two have in common. Never changes a file.</summary>
     public string? CompareWith { get; set; }
 
+    /// <summary>With <see cref="CompareWith"/>: a folder on that drive that is to hold a copy of <see cref="Root"/>; what the drive already has is hard-linked there.</summary>
+    public string? LinkTo { get; set; }
+
     public int Threads { get; set; } = Math.Clamp(Environment.ProcessorCount, 1, 4);
     public string? CachePath { get; set; }
     public bool Verbose { get; set; }
