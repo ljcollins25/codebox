@@ -90,7 +90,8 @@ logical size of each replaced file as freed; actual free-space readings may lag 
 ```
 fsdedup E:\ --compare D:\                                 what do the two have in common?
 fsdedup E:\ --compare D:\ --link-to D:\FromE --what-if    what would be linked, what is left to copy, is there room?
-fsdedup E:\ --compare D:\ --link-to D:\FromE              link, then print the robocopy command
+fsdedup E:\ --compare D:\ --link-to D:\FromE              link; the robocopy command is printed at the start and the end
+fsdedup E:\ --link-to D:\FromE --robocopy-command         only print that command
 ```
 
 This puts a whole copy of E: into `D:\FromE` without storing again what D: already holds. A hard link is made only after

@@ -20,6 +20,9 @@ public sealed class DedupOptions
     /// <summary>With <see cref="CompareWith"/>: a folder on that drive that is to hold a copy of <see cref="Root"/>; what the drive already has is hard-linked there.</summary>
     public string? LinkTo { get; set; }
 
+    /// <summary>Only print the robocopy command for <see cref="Root"/> to <see cref="LinkTo"/>; look at nothing.</summary>
+    public bool RobocopyCommand { get; set; }
+
     public int Threads { get; set; } = Math.Clamp(Environment.ProcessorCount, 1, 4);
     public string? CachePath { get; set; }
     public bool Verbose { get; set; }

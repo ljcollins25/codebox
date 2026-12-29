@@ -57,7 +57,7 @@ public sealed class Linker(DedupOptions options, TextWriter? log = null)
             }
         r.LeftToCopyBytes = r.Compare.A.Bytes - r.LinkedBytes;
         r.TargetFreeBytes = Native.FreeSpace(Path.GetPathRoot(target)!);
-        r.Robocopy = $"robocopy {Quote(from)} {Quote(target)} /E /XC /XN /XO /XJ /COPY:DAT /DCOPY:DT /R:1 /W:1 /XD *RECYCLE.BIN \"System Volume Information\"";
+        r.Robocopy = Robocopy(options.Root, options.LinkTo!);
         return r;
     }
 
@@ -95,5 +95,9 @@ public sealed class Linker(DedupOptions options, TextWriter? log = null)
 
     /// <summary>Named streams, without the "came from the internet" mark.</summary>
     static List<string> Named(string path) => Native.AlternateStreams(path).Where(x => !x.Contains("Zone.Identifier", StringComparison.OrdinalIgnoreCase)).ToList();
+    /// <summary>The command that copies what is missing in <paramref name="to"/> and touches nothing that exists there.</summary>
+    public static string Robocopy(string from, string to) =>
+        $"robocopy {Quote(Full(from))} {Quote(Full(to))} /E /XC /XN /XO /XJ /COPY:DAT /DCOPY:DT /R:1 /W:1 /XD *RECYCLE.BIN \"System Volume Information\"";
+    static string Full(string p) { var f = Path.GetFullPath(p); return f.Length > 3 ? f.TrimEnd('\\', '/') : f; }
     static string Quote(string p) => p.Contains(' ') ? $"\"{p}\"" : p;
 }

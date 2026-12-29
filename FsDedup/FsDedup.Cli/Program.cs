@@ -15,6 +15,7 @@ internal static class Cli
           --compare <folder>  report what this second folder (another drive, say) shares with the first; changes nothing
           --link-to <folder>  with --compare: first half of copying the first folder into this one, on the second drive;
                           what that drive already has is hard-linked, then robocopy (command is printed) copies the rest
+          --robocopy-command  with --link-to: print only that robocopy command, at once
           --sample-from N files of at least N are matched by samples, not read whole (default 16M)
           --full          read every candidate whole
           --min-size N    ignore files smaller than N bytes (suffix K, M, G allowed; default 64K)
@@ -37,8 +38,16 @@ internal static class Cli
             return ex.Message.Length == 0 ? 0 : 2;
         }
 
+        if (options.RobocopyCommand) { stdout.WriteLine(Linker.Robocopy(options.Root, options.LinkTo!)); return 0; }
+
         if (options.LinkTo is not null)
         {
+            if (!options.Json)
+            {
+                stdout.WriteLine($"robocopy command for afterwards, once the links {(options.WhatIf ? "are really made (this run only looks)" : "are made")}:");
+                stdout.WriteLine("  " + Linker.Robocopy(options.Root, options.LinkTo));
+                stdout.WriteLine();
+            }
             LinkReport l;
             try { l = new Linker(options, stderr).Run(); }
             catch (Exception ex) when (ex is DirectoryNotFoundException or ArgumentException) { stderr.WriteLine($"fsdedup: {ex.Message}"); return 2; }
@@ -91,6 +100,7 @@ internal static class Cli
                     break;
                 case "--compare": o.CompareWith = Value(); o.WhatIf = true; break;
                 case "--link-to": o.LinkTo = Value(); break;
+                case "--robocopy-command": o.RobocopyCommand = true; break;
                 case "--sample-from": o.SampleFrom = ParseSize(Value()); break;
                 case "--full": o.SampleFrom = 0; break;
                 case "--cache": o.CachePath = Value(); break;
@@ -108,6 +118,11 @@ internal static class Cli
         }
         if (folder is null) throw new ArgumentException("a folder is required");
         o.Root = folder;
+        if (o.RobocopyCommand)
+        {
+            if (o.LinkTo is null) throw new ArgumentException("--robocopy-command needs --link-to <folder>");
+            return o;
+        }
         if (o.LinkTo is not null)
         {
             if (o.CompareWith is null) throw new ArgumentException("--link-to needs --compare <the drive to look on>");
@@ -145,7 +160,7 @@ internal static class Cli
         if (l.OtherDate > 0) w.WriteLine($"   show the date of the file they are linked to: {l.OtherDate}");
         foreach (var e in l.Errors) w.WriteLine($"error: {e}");
         w.WriteLine($"still to copy: about {Bytes(l.LeftToCopyBytes)}; free on the target: {Bytes(l.TargetFreeBytes)}{(l.LeftToCopyBytes > l.TargetFreeBytes ? "  NOT ENOUGH" : "")}");
-        w.WriteLine("copy the rest with (keep /XC /XN /XO: without them robocopy writes into the linked files):");
+        w.WriteLine((l.WhatIf ? "nothing is linked yet; run this again without --what-if, then " : "") + "copy the rest with (keep /XC /XN /XO: without them robocopy writes into the linked files):");
         w.WriteLine("  " + l.Robocopy);
     }
 

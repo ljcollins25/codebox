@@ -43,6 +43,14 @@ public class LinkerTests
         finally { if (Directory.Exists(t)) Directory.Delete(t, true); }
     }
 
+    [WindowsFact]
+    public void The_robocopy_command_has_full_paths_and_the_switches_that_protect_links()
+    {
+        const string tail = " /E /XC /XN /XO /XJ /COPY:DAT /DCOPY:DT /R:1 /W:1 /XD *RECYCLE.BIN \"System Volume Information\"";
+        Assert.Equal(@"robocopy E:\ D:\FromE" + tail, Linker.Robocopy(@"E:\", @"D:\FromE\"));
+        Assert.StartsWith(@"robocopy ""E:\my films"" ""D:\from E"" /E /XC /XN /XO ", Linker.Robocopy(@"E:\my films\", @"D:\from E"));
+    }
+
     [RefsFact]
     public void Refuses_a_target_on_another_drive_than_the_compared_one()
     {
