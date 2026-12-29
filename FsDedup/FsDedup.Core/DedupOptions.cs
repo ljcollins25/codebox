@@ -8,6 +8,15 @@ public sealed class DedupOptions
     public required string Root { get; set; }
     public bool WhatIf { get; set; }
     public long MinSize { get; set; } = DefaultMinSize;
+    /// <summary>
+    /// Files of at least this size are matched by samples (start, end and seven places between) instead of being read
+    /// whole; 0 = always read whole. A replacement still compares every byte first, so this changes only the report.
+    /// </summary>
+    public long SampleFrom { get; set; } = 16L << 20;
+
+    /// <summary>A second folder, usually another drive: report what the two have in common. Never changes a file.</summary>
+    public string? CompareWith { get; set; }
+
     public int Threads { get; set; } = Math.Clamp(Environment.ProcessorCount, 1, 4);
     public string? CachePath { get; set; }
     public bool Verbose { get; set; }

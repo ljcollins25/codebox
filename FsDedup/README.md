@@ -12,6 +12,9 @@ fsdedup <folder> [--what-if] [--min-size N] [--threads N] [--cache path] [--verb
 | option | meaning |
 | --- | --- |
 | `--what-if` | Report the groups, the files that would be replaced and the bytes that would be freed. Writes nothing except the hash cache. |
+| `--compare <folder>` | Report what a second folder, usually on another drive, has in common with the first, by drive and by folder. Never changes a file; writes no cache unless `--cache` names one. |
+| `--sample-from N` | Files of at least N bytes are matched by samples instead of being read whole. Default 16 MB. |
+| `--full` | Read every candidate whole. |
 | `--min-size N` | Ignore files smaller than N bytes (`64K`, `1M`, `2G` allowed). Default 64 KB; never below one cluster. |
 | `--threads N` | Files hashed in parallel. Default min(4, cores). |
 | `--cache path` | Hash cache file. Default `<folder>\.fsdedup-cache.jsonl`. |
@@ -31,7 +34,10 @@ Exit code: 0 ok, 1 the run finished but reported errors, 2 bad arguments or unsu
    below `--min-size`, on another volume, unreadable or locked, and the tool's own files (`.fsdedup-*`).
 2. **Group by size.** A size seen once is never read.
 3. **Partial hash** (first and last 64 KB, xxHash-128, System.IO.Hashing) splits each size group.
-4. **Full hash** only for survivors: 1 MB sequential reads, bounded parallelism (`--threads`).
+4. **Samples** for survivors of 16 MB and more (`--sample-from`): 64 KB at seven places evenly spread, the middle among
+   them, on top of the start and end. Files that differ only between those places are reported as the same; a replacement
+   compares every byte first, so it is then refused, not done.
+   **Full hash** for smaller survivors: 1 MB sequential reads, bounded parallelism (`--threads`).
 5. **Hash cache**: JSON lines, versioned, written atomically, keyed by volume + 128-bit file ID + size + last-write
    time. A rerun reads only changed files.
 6. **Original** per group: oldest by creation time, ties by path. Groups are split so no original has more than 8175

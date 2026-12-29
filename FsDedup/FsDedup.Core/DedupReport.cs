@@ -41,6 +41,8 @@ public sealed class GroupReport
     public long Size { get; set; }
     public string Hash { get; set; } = "";
     public string Original { get; set; } = "";
+    /// <summary>Matched by samples, not read whole.</summary>
+    public bool Sampled { get; set; }
     public List<string> Duplicates { get; set; } = new();
     public List<string> AlreadyShared { get; set; } = new();
     [JsonIgnore] public int Index { get; set; }

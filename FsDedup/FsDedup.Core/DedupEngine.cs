@@ -75,7 +75,7 @@ public sealed class DedupEngine(DedupOptions options, RunHooks? hooks = null, Te
         }
         var seen = new HashSet<CacheKey>(files.Select(f => f.Key));
         foreach (var f in files)
-            if (cache.Get(f.Key) is { } e) { f.Partial = e.Partial; f.Full = e.Full; }
+            Matcher.FromCache(f, cache);
 
         // 2. Same size only; a size seen once is never opened.
         var hashTimer = Stopwatch.StartNew();
@@ -84,12 +84,8 @@ public sealed class DedupEngine(DedupOptions options, RunHooks? hooks = null, Te
         using var printer = options.Json || log is null ? null : new ProgressPrinter(progress, log);
 
         // 3. Partial hash, then 4. full hash, only for what survived the step before.
-        var candidates = sized.SelectMany(g => g).ToList();
-        HashAll(candidates, (f, h) => f.Partial ??= Hasher.Partial(h, f.Id.Size, progress), f => f.Partial is not null, cache, (e, f) => e.Partial = f.Partial, skipped, errors, cancel);
-        candidates = candidates.Where(f => f.Partial is not null).ToList();
-        var partialGroups = candidates.GroupBy(f => (f.Id.Size, f.Partial)).Where(g => g.Count() > 1).SelectMany(g => g).ToList();
-        HashAll(partialGroups, (f, h) => f.Full ??= Hasher.Full(h, f.Id.Size, progress), f => f.Full is not null, cache, (e, f) => e.Full = f.Full, skipped, errors, cancel);
-        var groups = partialGroups.Where(f => f.Full is not null).GroupBy(f => (f.Id.Size, f.Full)).Where(g => g.Count() > 1).ToList();
+        var matcher = new Matcher(options, progress, cache, skipped, errors);
+        var groups = matcher.Match(sized.SelectMany(g => g).ToList(), out var candidates, cancel);
         hashTimer.Stop();
         report.HashSeconds = hashTimer.Elapsed.TotalSeconds;
         report.BytesHashed = progress.BytesHashed;
@@ -100,7 +96,7 @@ public sealed class DedupEngine(DedupOptions options, RunHooks? hooks = null, Te
         // 5. Plan: oldest by creation time is the original (ties by path); split by the strategy's reference limit.
         var chunks = new List<Chunk>();
         int limit = Math.Max(2, hooks.MaxReferencesOverride ?? strategy.MaxReferencesPerOriginal);
-        foreach (var g in groups.OrderBy(g => g.Key.Size).ThenBy(g => g.Key.Full))
+        foreach (var g in groups.OrderBy(g => g.Key.Size).ThenBy(g => g.Key.Hash))
         {
             var members = g.OrderBy(f => f.Id.CreationTicks).ThenBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
             report.Groups++;
@@ -129,7 +125,8 @@ public sealed class DedupEngine(DedupOptions options, RunHooks? hooks = null, Te
                     Report = new GroupReport
                     {
                         Size = original.Id.Size,
-                        Hash = original.Full!.Value.ToString("x32"),
+                        Hash = original.Deciding!.Value.ToString("x32"),
+                        Sampled = original.Sample is not null,
                         Original = original.Path,
                         Duplicates = dups.Select(d => d.Path).ToList(),
                         AlreadyShared = shared.Select(d => d.Path).ToList(),
@@ -175,7 +172,7 @@ public sealed class DedupEngine(DedupOptions options, RunHooks? hooks = null, Te
                             {
                                 var newKey = new CacheKey(ni.VolumeSerial, ni.FileId, ni.Size, ni.WriteTicks);
                                 var e = cache.GetOrAdd(newKey);
-                                e.Partial = d.Partial; e.Full = d.Full;
+                                e.Partial = d.Partial; e.Full = d.Full; e.Sample = d.Sample;
                                 seen.Add(newKey);
                             }
                             log?.WriteLineIf(options.Verbose, $"replaced {d.Path}");
@@ -211,33 +208,8 @@ public sealed class DedupEngine(DedupOptions options, RunHooks? hooks = null, Te
 
     /// <summary>Bytes in whole clusters: what sharing can free (a final partial cluster is copied, not shared).</summary>
     private static long Whole(long size, long cluster) => size / cluster * cluster;
-
-    /// <summary>Gives every file the hash it lacks (cache first, then a read), in parallel; failures drop out of the run.</summary>
-    private void HashAll(List<FileEntry> files, Action<FileEntry, Microsoft.Win32.SafeHandles.SafeFileHandle> compute,
-        Func<FileEntry, bool> has, HashCache cache, Action<CacheEntry, FileEntry> store,
-        ConcurrentDictionary<string, long> skipped, ConcurrentBag<string> errors, CancellationToken cancel)
-    {
-        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, options.Threads), CancellationToken = cancel }, f =>
-        {
-            if (has(f)) return;
-            try
-            {
-                using var h = Native.OpenRead(f.Path, FileShare.Read);
-                compute(f, h);
-                if (!Native.ReadIdentity(h).SameContentKey(f.Id)) throw new IOException("changed while being hashed");
-                if (!f.ReadFromDisk) { f.ReadFromDisk = true; Interlocked.Increment(ref progress.FilesHashed); }
-                store(cache.GetOrAdd(f.Key), f);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
-            {
-                skipped.AddOrUpdate(SkipReason.Unreadable, 1, (_, n) => n + 1);
-                errors.Add($"{f.Path}: {ex.Message}");
-                f.Partial = null; f.Full = null;
-            }
-        });
-    }
-
 }
+
 internal static class WriterExtensions
 {
     public static void WriteLineIf(this TextWriter w, bool condition, string text)

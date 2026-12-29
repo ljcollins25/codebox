@@ -41,6 +41,29 @@ public static class Hasher
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
+    /// <summary>Places read inside a large file, evenly spread; the 4th of 7 is the middle. Start and end are in the partial hash.</summary>
+    public const int SamplePoints = 7;
+
+    /// <summary>64 KB at each of <see cref="SamplePoints"/> places. Files that differ only between them look the same.</summary>
+    public static UInt128 Sample(SafeFileHandle h, long size, Progress progress)
+    {
+        var hash = new XxHash128();
+        var buffer = ArrayPool<byte>.Shared.Rent(PartialBytes);
+        try
+        {
+            for (int i = 1; i <= SamplePoints; i++)
+            {
+                long offset = size / (SamplePoints + 1) * i / 4096 * 4096;
+                int want = (int)Math.Min(PartialBytes, size - offset);
+                ReadExactly(h, buffer, offset, want);
+                hash.Append(buffer.AsSpan(0, want));
+                Interlocked.Add(ref progress.BytesHashed, want);
+            }
+            return hash.GetCurrentHashAsUInt128();
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     public static UInt128 Full(SafeFileHandle h, long size, Progress progress)
     {
         var hash = new XxHash128();

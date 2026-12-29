@@ -11,6 +11,10 @@ public sealed class FileEntry
     public CacheKey Key => new(Id.VolumeSerial, Id.FileId, Id.Size, Id.WriteTicks);
     public UInt128? Partial { get; set; }
     public UInt128? Full { get; set; }
+    /// <summary>Hash of samples spread over the file (large files, see <see cref="Hasher.Sample"/>).</summary>
+    public UInt128? Sample { get; set; }
+    /// <summary>What decides whether two files are the same: the samples for a large file, else every byte.</summary>
+    public UInt128? Deciding => Sample ?? Full;
     public bool ReadFromDisk { get; set; }
 }
 

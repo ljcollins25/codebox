@@ -11,6 +11,7 @@ public sealed class CacheEntry
 {
     public UInt128? Partial { get; set; }
     public UInt128? Full { get; set; }
+    public UInt128? Sample { get; set; }
 }
 
 /// <summary>
@@ -24,7 +25,7 @@ public sealed class HashCache
     private readonly ConcurrentDictionary<CacheKey, CacheEntry> entries = new();
 
     private sealed record Header(string Fsdedup, int Version);
-    private sealed record Line(string V, string I, long S, long W, string? P, string? F);
+    private sealed record Line(string V, string I, long S, long W, string? P, string? F, string? M = null);
 
     public int Count => entries.Count;
 
@@ -55,6 +56,7 @@ public sealed class HashCache
                     {
                         Partial = l.P is null ? null : UInt128.Parse(l.P, NumberStyles.HexNumber),
                         Full = l.F is null ? null : UInt128.Parse(l.F, NumberStyles.HexNumber),
+                        Sample = l.M is null ? null : UInt128.Parse(l.M, NumberStyles.HexNumber),
                     };
                 }
                 catch (Exception ex) when (ex is JsonException or FormatException or OverflowException) { /* skip a bad line */ }
@@ -77,9 +79,9 @@ public sealed class HashCache
             w.WriteLine(JsonSerializer.Serialize(new Header("cache", Version), Json));
             foreach (var (key, e) in entries)
             {
-                if (!keep.Contains(key) || (e.Partial is null && e.Full is null)) continue;
+                if (!keep.Contains(key) || (e.Partial is null && e.Full is null && e.Sample is null)) continue;
                 w.WriteLine(JsonSerializer.Serialize(new Line(key.Volume.ToString("x"), key.FileId.ToString("x"), key.Size,
-                    key.WriteTicks, e.Partial?.ToString("x"), e.Full?.ToString("x")), Json));
+                    key.WriteTicks, e.Partial?.ToString("x"), e.Full?.ToString("x"), e.Sample?.ToString("x")), Json));
             }
             w.Flush();
             fs.Flush(true);

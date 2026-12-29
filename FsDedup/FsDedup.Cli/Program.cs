@@ -12,6 +12,9 @@ internal static class Cli
         usage: fsdedup <folder> [--what-if] [--min-size N] [--threads N] [--cache path] [--verbose] [--json] [--mode clone|hardlink]
 
           --what-if       report only; writes nothing except the hash cache
+          --compare <folder>  report what this second folder (another drive, say) shares with the first; changes nothing
+          --sample-from N files of at least N are matched by samples, not read whole (default 16M)
+          --full          read every candidate whole
           --min-size N    ignore files smaller than N bytes (suffix K, M, G allowed; default 64K)
           --threads N     files hashed in parallel (default min(4, cores))
           --cache path    hash cache file (default: <folder>\.fsdedup-cache.jsonl)
@@ -30,6 +33,16 @@ internal static class Cli
             if (ex.Message.Length > 0) stderr.WriteLine($"fsdedup: {ex.Message}");
             stderr.WriteLine(Usage);
             return ex.Message.Length == 0 ? 0 : 2;
+        }
+
+        if (options.CompareWith is not null)
+        {
+            CompareReport c;
+            try { c = new Comparer(options, stderr).Run(); }
+            catch (Exception ex) when (ex is DirectoryNotFoundException or ArgumentException) { stderr.WriteLine($"fsdedup: {ex.Message}"); return 2; }
+            if (options.Json) stdout.WriteLine(JsonSerializer.Serialize(c, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+            else PrintCompare(c, options, stdout);
+            return c.Errors.Count > 0 ? 1 : 0;
         }
 
         DedupReport report;
@@ -64,6 +77,9 @@ internal static class Cli
                 case "--threads":
                     o.Threads = int.TryParse(Value(), out var t) && t > 0 ? t : throw new ArgumentException("--threads needs a positive number");
                     break;
+                case "--compare": o.CompareWith = Value(); o.WhatIf = true; break;
+                case "--sample-from": o.SampleFrom = ParseSize(Value()); break;
+                case "--full": o.SampleFrom = 0; break;
                 case "--cache": o.CachePath = Value(); break;
                 case "--mode": o.Mode = Value(); break;
                 case "--settle":
@@ -100,6 +116,27 @@ internal static class Cli
         _ => $"{n} B",
     };
 
+    private static void PrintCompare(CompareReport c, DedupOptions o, TextWriter w)
+    {
+        void Side(string name, CompareSide s)
+        {
+            w.WriteLine($"{name}: {s.Root}  {s.Files} files, {Bytes(s.Bytes)}");
+            w.WriteLine($"   extra copies inside it: {s.ExtraCopies} files, {Bytes(s.ExtraBytes)}");
+            w.WriteLine($"   also on the other one:  {s.AlsoOnOther} files, {Bytes(s.AlsoOnOtherBytes)};  only here: {Bytes(s.Bytes - s.AlsoOnOtherBytes)}");
+            if (s.Skipped.Count > 0) w.WriteLine("   not looked at: " + string.Join(", ", s.Skipped.Select(kv => $"{kv.Key} {kv.Value}")));
+            foreach (var f in s.Folders.Where(f => f.ExtraBytes + f.AlsoOnOtherBytes > 0).Take(o.Verbose ? int.MaxValue : 15))
+                w.WriteLine($"     {f.Folder}: {Bytes(f.Bytes)}, extra copies {Bytes(f.ExtraBytes)}, also on the other {Bytes(f.AlsoOnOtherBytes)}");
+        }
+        Side("A", c.A); Side("B", c.B);
+        w.WriteLine($"both together: {Bytes(c.A.Bytes + c.B.Bytes)}; with one copy of each file: {Bytes(c.BytesOnceEach)}");
+        if (c.SampledGroups > 0) w.WriteLine($"matched by samples, not read whole: {c.SampledGroups} groups, {Bytes(c.SampledBytes)} of copies (--full reads them)");
+        if (o.Verbose)
+            foreach (var g in c.GroupList) { w.WriteLine($"  {Bytes(g.Size)} each{(g.Sampled ? ", sampled" : "")}:"); foreach (var p in g.Duplicates.Prepend(g.Original)) w.WriteLine($"    {p}"); }
+        foreach (var e in c.Errors.Take(o.Verbose ? int.MaxValue : 20)) w.WriteLine($"error: {e}");
+        if (!o.Verbose && c.Errors.Count > 20) w.WriteLine($"... {c.Errors.Count - 20} more errors (--verbose)");
+        w.WriteLine($"read {Bytes(c.BytesRead)} in {c.ElapsedSeconds:F1} s");
+    }
+
     private static void Print(DedupReport r, DedupOptions o, TextWriter w)
     {
         w.WriteLine($"{(r.WhatIf ? "what-if: " : "")}{r.Root} ({r.FileSystem}, {r.ClusterSize} B clusters), mode {r.Mode}");
@@ -111,7 +148,7 @@ internal static class Cli
         if (r.WhatIf || o.Verbose)
             foreach (var g in r.GroupList)
             {
-                w.WriteLine($"  group {g.Hash[..8]} ({Bytes(g.Size)} each): original {g.Original}");
+                w.WriteLine($"  group {g.Hash[..8]} ({Bytes(g.Size)} each{(g.Sampled ? ", sampled" : "")}): original {g.Original}");
                 foreach (var d in g.Duplicates) w.WriteLine($"    {(r.WhatIf ? "would replace" : "replace")}  {d}");
                 foreach (var d in g.AlreadyShared) w.WriteLine($"    already shared {d}");
             }
