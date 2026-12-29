@@ -7,7 +7,21 @@ namespace FsDedup;
 /// <summary>Shared progress counters, read by the progress printer while hashing runs.</summary>
 public sealed class Progress
 {
-    public long BytesHashed, FilesHashed, FilesFromCache, FilesPlanned;
+    public long BytesHashed, FilesHashed;
+
+    /// <summary>The step going on now.</summary>
+    public Phase? Now { get; private set; }
+    public event Action<Phase>? Finished;
+
+    public Phase Begin(string name, long bytes, long files) => Set(new Phase(name, bytes, files, null))!;
+    public Phase Begin(string name, Func<string> text) => Set(new Phase(name, 0, 0, text))!;
+    public void End() => Set(null);
+    Phase? Set(Phase? next) { var was = Now; Now = next; if (was is not null) Finished?.Invoke(was); return next; }
+
+    /// <summary>Bytes read while hashing.</summary>
+    public void Hashed(long n) { Interlocked.Add(ref BytesHashed, n); Compared(n); }
+    /// <summary>Bytes of the present step.</summary>
+    public void Compared(long n) { if (Now is { } p) Interlocked.Add(ref p.BytesDone, n); }
 }
 
 /// <summary>xxHash-128 of files: a partial hash (first and last 64 KB) and a full hash, with large sequential reads.</summary>
@@ -35,7 +49,7 @@ public static class Hasher
                 ReadExactly(h, buffer, lastStart, lastLen);
                 hash.Append(buffer.AsSpan(0, lastLen));
             }
-            Interlocked.Add(ref progress.BytesHashed, firstEnd + lastLen);
+            progress.Hashed(firstEnd + lastLen);
             return hash.GetCurrentHashAsUInt128();
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
@@ -57,7 +71,7 @@ public static class Hasher
                 int want = (int)Math.Min(PartialBytes, size - offset);
                 ReadExactly(h, buffer, offset, want);
                 hash.Append(buffer.AsSpan(0, want));
-                Interlocked.Add(ref progress.BytesHashed, want);
+                progress.Hashed(want);
             }
             return hash.GetCurrentHashAsUInt128();
         }
@@ -76,7 +90,7 @@ public static class Hasher
                 ReadExactly(h, buffer, offset, want);
                 hash.Append(buffer.AsSpan(0, want));
                 offset += want;
-                Interlocked.Add(ref progress.BytesHashed, want);
+                progress.Hashed(want);
             }
             return hash.GetCurrentHashAsUInt128();
         }

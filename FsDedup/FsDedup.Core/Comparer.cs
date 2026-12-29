@@ -38,6 +38,7 @@ public sealed class CompareReport
 /// <summary>Compares two folders, on one drive or two. Opens files only for reading; writes nothing but a cache the caller asks for.</summary>
 public sealed class Comparer(DedupOptions options, TextWriter? log = null)
 {
+    private readonly Progress progress = new();
     /// <summary>Contents that exist on both sides: the files of A and those of B.</summary>
     public List<(List<FileEntry> A, List<FileEntry> B)> OnBoth { get; } = [];
     /// <summary>Every name of a file of A that has more than one.</summary>
@@ -46,19 +47,21 @@ public sealed class Comparer(DedupOptions options, TextWriter? log = null)
     public CompareReport Run(CancellationToken cancel = default)
     {
         if (!options.WhatIf) throw new ArgumentException("comparing two folders only reports");
+        using var status = new StatusLine(log, progress, options.ProgressInPlace);
         var sw = Stopwatch.StartNew(); var report = new CompareReport(); var errors = new ConcurrentBag<string>(); var scanErrors = new List<string>();
         var cache = options.CachePath is null ? new HashCache() : HashCache.Load(options.CachePath);
         var hashSkips = new ConcurrentDictionary<string, long>();
         // both drives are walked at the same time; a file with several names counts once
         List<FileEntry>[] sides = [[], []]; CompareSide[] info = [report.A, report.B]; string[] roots = [Root(options.Root), Root(options.CompareWith!)];
+        ConcurrentDictionary<string, long>[] skips = [new(), new()]; List<string>[] errs = [[], []];
+        var scanners = Enumerable.Range(0, 2).Select(i => new Scanner(roots[i], options.MinSize, new HashSet<string>(StringComparer.OrdinalIgnoreCase), skips[i], errs[i], includeHardLinks: true)).ToArray();
+        progress.Begin("listing", () => $"{scanners[0].Found}; {scanners[1].Found}");
         Parallel.For(0, 2, i =>
         {
-            var skipped = new ConcurrentDictionary<string, long>(); var errs = new List<string>();
-            sides[i] = new Scanner(roots[i], options.MinSize, new HashSet<string>(StringComparer.OrdinalIgnoreCase), skipped, errs, includeHardLinks: true).Scan();
-            info[i].Root = roots[i]; foreach (var kv in skipped) info[i].Skipped[kv.Key] = kv.Value;
-            lock (scanErrors) scanErrors.AddRange(errs);
-            log?.WriteLine($"{roots[i]}: {sides[i].Count} files listed");
+            sides[i] = scanners[i].Scan();
+            info[i].Root = roots[i]; foreach (var kv in skips[i]) info[i].Skipped[kv.Key] = kv.Value;
         });
+        progress.End(); scanErrors.AddRange(errs[0].Concat(errs[1]));
         var ids = new HashSet<(ulong, UInt128)>();
         foreach (var g in sides[0].Where(f => f.Id.Links > 1).GroupBy(f => (f.Id.VolumeSerial, f.Id.FileId)).Where(g => g.Count() > 1))
             OtherNames[g.First()] = g.Skip(1).Select(f => f.Path).ToList();
@@ -69,12 +72,9 @@ public sealed class Comparer(DedupOptions options, TextWriter? log = null)
         }
         var onB = new HashSet<FileEntry>(sides[1]);
         var all = sides[0].Concat(sides[1]).ToList(); foreach (var f in all) Matcher.FromCache(f, cache);
-        var progress = new Progress();
         var sameSize = all.GroupBy(f => f.Id.Size).Where(g => g.Count() > 1).SelectMany(g => g).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).ToList();
-        progress.FilesPlanned = sameSize.Count;
-        List<IGrouping<(long Size, UInt128 Hash), FileEntry>> groups;
-        using (log is null ? null : new ProgressPrinter(progress, log))
-            groups = new Matcher(options, progress, cache, hashSkips, errors).Match(sameSize, out _, cancel);
+        var groups = new Matcher(options, progress, cache, hashSkips, errors).Match(sameSize, out _, cancel);
+        progress.End();
 
         var extra = new HashSet<FileEntry>(); var shared = new HashSet<FileEntry>(); long duplicated = 0;
         foreach (var g in groups.OrderByDescending(g => g.Key.Size * (g.Count() - 1)))

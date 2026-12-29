@@ -38,6 +38,7 @@ internal static class Cli
             return ex.Message.Length == 0 ? 0 : 2;
         }
 
+        options.ProgressInPlace = !Console.IsErrorRedirected;
         if (options.RobocopyCommand) { stdout.WriteLine(Linker.Robocopy(options.Root, options.LinkTo!)); return 0; }
 
         if (options.LinkTo is not null)

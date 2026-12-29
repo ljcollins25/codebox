@@ -29,6 +29,7 @@ public sealed class LinkReport
 /// </summary>
 public sealed class Linker(DedupOptions options, TextWriter? log = null)
 {
+    private readonly Progress progress = new();
     static readonly string[] SystemFolders = ["$RECYCLE.BIN", "System Volume Information"];
 
     public LinkReport Run(CancellationToken cancel = default)
@@ -39,22 +40,29 @@ public sealed class Linker(DedupOptions options, TextWriter? log = null)
         if (Native.ReadIdentity(there).VolumeSerial != bVolume) throw new ArgumentException("--link-to must be on the same drive as --compare: hard links cannot cross drives");
         if (Native.ReadIdentity(from).VolumeSerial == bVolume) throw new ArgumentException("the two folders are on one drive: use --mode hardlink there");
 
-        var comparer = new Comparer(new DedupOptions { Root = options.Root, CompareWith = options.CompareWith, WhatIf = true, MinSize = options.MinSize, Threads = options.Threads, SampleFrom = options.SampleFrom, CachePath = options.CachePath }, log);
+        var comparer = new Comparer(new DedupOptions { Root = options.Root, CompareWith = options.CompareWith, WhatIf = true, MinSize = options.MinSize, Threads = options.Threads, SampleFrom = options.SampleFrom, CachePath = options.CachePath, ProgressInPlace = options.ProgressInPlace }, log);
         var r = new LinkReport { Compare = comparer.Run(cancel), Target = target, WhatIf = options.WhatIf };
-        from = r.Compare.A.Root; long sinceLog = Environment.TickCount64;
+        from = r.Compare.A.Root; var todo = new List<(FileEntry File, List<FileEntry> OnTarget, List<string> Missing)>();
         foreach (var (a, b) in comparer.OnBoth.OrderBy(m => m.A[0].Path, StringComparer.OrdinalIgnoreCase))
             foreach (var s in a)
             {
-                cancel.ThrowIfCancellationRequested();
                 var names = (comparer.OtherNames.TryGetValue(s, out var o) ? o.Prepend(s.Path) : [s.Path])
                     .Select(p => Path.GetRelativePath(from, p)).Where(p => !SystemFolders.Contains(p.Split('\\')[0], StringComparer.OrdinalIgnoreCase)).ToList();
                 var missing = names.Select(n => Path.Combine(target, n)).Where(p => !Path.Exists(Native.Long(p))).ToList();
                 r.AlreadyThere += names.Count - missing.Count;
-                if (missing.Count == 0) continue;
+                if (missing.Count > 0) todo.Add((s, b, missing));
+            }
+        using (new StatusLine(options.WhatIf ? null : log, progress, options.ProgressInPlace))
+        {
+            var step = progress.Begin("comparing every byte and linking", todo.Sum(x => x.File.Id.Size), todo.Count); long before = 0;
+            foreach (var (s, b, missing) in todo)
+            {
+                cancel.ThrowIfCancellationRequested();
                 try { LinkOne(s, b, missing, r); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception) { r.Errors.Add($"{s.Path}: {ex.Message}"); }
-                if (log is not null && Environment.TickCount64 - sinceLog > 5000) { sinceLog = Environment.TickCount64; log.WriteLine($"linked {r.Linked} files, {r.LinkedBytes >> 30} GB"); }
+                step.BytesDone = before += s.Id.Size; step.FilesDone++;
             }
+        }
         r.LeftToCopyBytes = r.Compare.A.Bytes - r.LinkedBytes;
         r.TargetFreeBytes = Native.FreeSpace(Path.GetPathRoot(target)!);
         r.Robocopy = Robocopy(options.Root, options.LinkTo!);
@@ -75,7 +83,7 @@ public sealed class Linker(DedupOptions options, TextWriter? log = null)
             using var held = Native.OpenRead(c.Path, FileShare.Read);
             if (!Native.ReadIdentity(held).SameContentKey(c.Id)) continue;
             if (streams.Except(Named(c.Path)).Any()) { streamsDiffer = true; continue; }
-            if (!Replacer.SameBytes(source, c.Path, s.Id.Size)) { different = true; continue; }
+            if (!Replacer.SameBytes(source, c.Path, s.Id.Size, progress)) { different = true; continue; }
             var full = false; var done = new List<string>();
             foreach (var p in missing)
             {

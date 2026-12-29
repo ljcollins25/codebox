@@ -41,7 +41,9 @@ public static class SkipReason
 /// <summary>Walks the tree without following reparse points and applies the per-file filters.</summary>
 public sealed class Scanner(string root, long minSize, ISet<string> toolFiles, ConcurrentDictionary<string, long> skipped, List<string> errors, bool includeHardLinks = false)
 {
-    public long FilesScanned;
+    public long FilesScanned, BytesListed;
+    /// <summary>For the progress line.</summary>
+    public string Found => $"{root} {Interlocked.Read(ref FilesScanned):N0} files, {StatusLine.Size(Interlocked.Read(ref BytesListed))}";
 
     public List<FileEntry> Scan()
     {
@@ -78,6 +80,7 @@ public sealed class Scanner(string root, long minSize, ISet<string> toolFiles, C
                 long length;
                 try { length = ((FileInfo)item).Length; }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Skip(SkipReason.Unreadable); continue; }
+                Interlocked.Add(ref BytesListed, length);
                 if (length < Math.Max(minSize, 1)) { Skip(SkipReason.BelowMinSize); continue; }
                 FileIdentity id;
                 try { id = Native.ReadIdentity(path); }

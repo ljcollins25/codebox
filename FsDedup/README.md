@@ -100,6 +100,12 @@ again after an interruption. The printed robocopy command copies the rest; keep 
 overwrites a linked file whose date differs, and with it every other name of that file. A linked file shows the date and
 permissions of the file it is linked to. Copies that exist only inside E: are all copied; `--mode hardlink` on D: joins them.
 
+## Progress
+
+Each step shows one line that is rewritten in place: percent, time left, amount done, speed (over the last minute), files.
+Listing a drive shows what was found so far. When the output goes to a file, a line is written every ten seconds instead.
+Progress goes to stderr, the report to stdout.
+
 ## Limits and observed behaviour
 
 

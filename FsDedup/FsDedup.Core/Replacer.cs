@@ -13,7 +13,7 @@ public sealed record ReplaceOutcome(ReplaceStatus Status, string? Reason = null,
 /// everything before it works on a hidden temp file next to D, and a failure at any step deletes that file and leaves D
 /// as it was. The journal says which step an interrupted run was in.
 /// </summary>
-public sealed class Replacer(IDedupStrategy strategy, VolumeInfo volume, Journal journal, RunHooks hooks)
+public sealed class Replacer(IDedupStrategy strategy, VolumeInfo volume, Journal journal, RunHooks hooks, Progress? progress = null)
 {
     public ReplaceOutcome Replace(FileEntry original, FileEntry dup)
     {
@@ -54,7 +54,7 @@ public sealed class Replacer(IDedupStrategy strategy, VolumeInfo volume, Journal
                 File.SetCreationTimeUtc(temp, DateTime.FromFileTimeUtc(now.CreationTicks));
                 File.SetLastWriteTimeUtc(temp, DateTime.FromFileTimeUtc(now.WriteTicks));
             }
-            if (!SameBytes(held, temp, now.Size)) return new(ReplaceStatus.Skipped, SkipReason.VerifyFailed);
+            if (!SameBytes(held, temp, now.Size, progress)) return new(ReplaceStatus.Skipped, SkipReason.VerifyFailed);
             hooks.BeforeSwap?.Invoke(dup.Path);
 
             var again = Native.ReadIdentity(held);
@@ -184,7 +184,7 @@ public sealed class Replacer(IDedupStrategy strategy, VolumeInfo volume, Journal
             return SkipReason.HardLinkAttributesMismatch;
         return null;    }
 
-    internal static bool SameBytes(SafeFileHandle a, string tempPath, long size)
+    internal static bool SameBytes(SafeFileHandle a, string tempPath, long size, Progress? progress = null)
     {
         using var b = Native.OpenRead(tempPath, FileShare.Read);
         if (RandomAccess.GetLength(a) != size || RandomAccess.GetLength(b) != size) return false;
@@ -196,7 +196,7 @@ public sealed class Replacer(IDedupStrategy strategy, VolumeInfo volume, Journal
             Hasher.ReadExactly(a, x, offset, want);
             Hasher.ReadExactly(b, y, offset, want);
             if (!x.AsSpan(0, want).SequenceEqual(y.AsSpan(0, want))) return false;
-            offset += want;
+            offset += want; progress?.Compared(want);
         }
         return true;
     }

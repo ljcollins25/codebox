@@ -28,6 +28,9 @@ public sealed class DedupOptions
     public bool Verbose { get; set; }
     public bool Json { get; set; }
 
+    /// <summary>Progress on one line that is rewritten (a console) instead of a line now and then.</summary>
+    public bool ProgressInPlace { get; set; }
+
     /// <summary>"clone" is the only mode implemented; "hardlink" is reserved (see <see cref="IDedupStrategy"/>).</summary>
     public string Mode { get; set; } = "clone";
 
