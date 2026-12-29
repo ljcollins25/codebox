@@ -45,7 +45,7 @@ internal static class Cli
         {
             if (!options.Json)
             {
-                stdout.WriteLine($"robocopy command for afterwards, once the links {(options.WhatIf ? "are really made (this run only looks)" : "are made")}:");
+                stdout.WriteLine($"Robocopy command, to run only after the links are made{(options.WhatIf ? " (this run is a preview and makes none)" : "")}:");
                 stdout.WriteLine("  " + Linker.Robocopy(options.Root, options.LinkTo));
                 stdout.WriteLine();
             }
@@ -144,6 +144,7 @@ internal static class Cli
 
     private static string Bytes(long n) => n switch
     {
+        >= 1L << 40 => $"{n / (double)(1L << 40):F2} TB",
         >= 1L << 30 => $"{n / (double)(1L << 30):F2} GB",
         >= 1L << 20 => $"{n / (double)(1L << 20):F1} MB",
         >= 1L << 10 => $"{n / (double)(1L << 10):F1} KB",
@@ -153,37 +154,47 @@ internal static class Cli
     private static void PrintLinks(LinkReport l, DedupOptions o, TextWriter w)
     {
         PrintCompare(l.Compare, o, w);
+        string from = l.Compare.A.Root, on = l.Compare.B.Root;
         w.WriteLine();
-        w.WriteLine($"{(l.WhatIf ? "what-if: would link" : "linked")} {l.Linked} files into {l.Target}: {Bytes(l.LinkedBytes)} that need no copy");
-        if (l.AlreadyThere > 0) w.WriteLine($"   already there: {l.AlreadyThere}");
-        if (l.Different > 0) w.WriteLine($"   looked the same but differ, left to copy: {l.Different}");
-        if (l.StreamsDiffer > 0) w.WriteLine($"   named streams differ, left to copy: {l.StreamsDiffer}");
-        if (l.OtherDate > 0) w.WriteLine($"   show the date of the file they are linked to: {l.OtherDate}");
+        w.WriteLine(l.WhatIf ? "PREVIEW, nothing was linked or copied" : "LINKED");
+        w.WriteLine($"   {(l.WhatIf ? "would be linked" : "linked")}, no copying needed: {l.Linked:N0} files, {Bytes(l.LinkedBytes)}");
+        if (l.AlreadyThere > 0) w.WriteLine($"   already in {l.Target}: {l.AlreadyThere:N0} files");
+        if (l.Different > 0) w.WriteLine($"   turned out to differ, robocopy will copy them: {l.Different:N0} files");
+        if (l.StreamsDiffer > 0) w.WriteLine($"   carry extra data (named streams), robocopy will copy them: {l.StreamsDiffer:N0} files");
+        if (l.OtherDate > 0) w.WriteLine($"   of the linked files, {l.OtherDate:N0} {(l.WhatIf ? "would get" : "got")} the date of the file already on {on}, not the date on {from}");
         foreach (var e in l.Errors) w.WriteLine($"error: {e}");
-        w.WriteLine($"still to copy: about {Bytes(l.LeftToCopyBytes)}; free on the target: {Bytes(l.TargetFreeBytes)}{(l.LeftToCopyBytes > l.TargetFreeBytes ? "  NOT ENOUGH" : "")}");
-        w.WriteLine((l.WhatIf ? "nothing is linked yet; run this again without --what-if, then " : "") + "copy the rest with (keep /XC /XN /XO: without them robocopy writes into the linked files):");
+        w.WriteLine($"   left for robocopy: about {Bytes(l.LeftToCopyBytes)}; free on {Path.GetPathRoot(l.Target)}: {Bytes(l.TargetFreeBytes)}{(l.LeftToCopyBytes > l.TargetFreeBytes ? "  NOT ENOUGH ROOM" : "")}");
+        w.WriteLine();
+        w.WriteLine(l.WhatIf ? "Next: run this again without --what-if to make the links. Only then copy the rest with:" : "Next: copy the rest with:");
         w.WriteLine("  " + l.Robocopy);
+        w.WriteLine("Keep /XC /XN /XO in it. Otherwise robocopy writes through the links into the original files.");
     }
 
     private static void PrintCompare(CompareReport c, DedupOptions o, TextWriter w)
     {
-        void Side(string name, CompareSide s)
+        void Side(CompareSide s, string other)
         {
-            w.WriteLine($"{name}: {s.Root}  {s.Files} files, {Bytes(s.Bytes)}");
-            w.WriteLine($"   extra copies inside it: {s.ExtraCopies} files, {Bytes(s.ExtraBytes)}");
-            w.WriteLine($"   also on the other one:  {s.AlsoOnOther} files, {Bytes(s.AlsoOnOtherBytes)};  only here: {Bytes(s.Bytes - s.AlsoOnOtherBytes)}");
-            if (s.Skipped.Count > 0) w.WriteLine("   not looked at: " + string.Join(", ", s.Skipped.Select(kv => $"{kv.Key} {kv.Value}")));
-            foreach (var f in s.Folders.Where(f => f.ExtraBytes + f.AlsoOnOtherBytes > 0).Take(o.Verbose ? int.MaxValue : 15))
-                w.WriteLine($"     {f.Folder}: {Bytes(f.Bytes)}, extra copies {Bytes(f.ExtraBytes)}, also on the other {Bytes(f.AlsoOnOtherBytes)}");
+            void Row(string what, long files, long bytes, string note) => w.WriteLine($"   {what.PadRight(Math.Max(26, Math.Max(s.Root.Length, other.Length) + 23))} {files,10:N0} files  {Bytes(bytes),10}{note}");
+            w.WriteLine(s.Root);
+            Row("everything", s.Files, s.Bytes, "");
+            Row($"also on {other}", s.AlsoOnOther, s.AlsoOnOtherBytes, "");
+            Row($"not on {other}", s.Files - s.AlsoOnOther, s.Bytes - s.AlsoOnOtherBytes, "");
+            Row($"duplicates within {s.Root}", s.ExtraCopies, s.ExtraBytes, "   (not counting the first copy)");
+            foreach (var kv in s.Skipped) w.WriteLine($"   not looked at: {kv.Value:N0} {(kv.Key == SkipReason.BelowMinSize ? $"files smaller than {Bytes(o.MinSize)}" : kv.Key)}");
+            var folders = s.Folders.Where(f => f.ExtraBytes + f.AlsoOnOtherBytes > 0).ToList();
+            if (folders.Count > 0) w.WriteLine("   folders with the most of it:");
+            foreach (var f in folders.Take(o.Verbose ? int.MaxValue : 15))
+                w.WriteLine($"     {f.Folder}: {Bytes(f.Bytes)}, of that {Bytes(f.AlsoOnOtherBytes)} also on {other}{(f.ExtraBytes > 0 ? $", {Bytes(f.ExtraBytes)} duplicates within {s.Root}" : "")}");
+            w.WriteLine();
         }
-        Side("A", c.A); Side("B", c.B);
-        w.WriteLine($"both together: {Bytes(c.A.Bytes + c.B.Bytes)}; with one copy of each file: {Bytes(c.BytesOnceEach)}");
-        if (c.SampledGroups > 0) w.WriteLine($"matched by samples, not read whole: {c.SampledGroups} groups, {Bytes(c.SampledBytes)} of copies (--full reads them)");
+        Side(c.A, c.B.Root); Side(c.B, c.A.Root);
+        w.WriteLine($"{c.A.Root} and {c.B.Root} together: {Bytes(c.A.Bytes + c.B.Bytes)}. With one copy of each file: {Bytes(c.BytesOnceEach)}.");
+        if (c.SampledGroups > 0) w.WriteLine($"{Bytes(c.SampledBytes)} of the duplicates are large files judged by samples (--full reads them completely).");
         if (o.Verbose)
-            foreach (var g in c.GroupList) { w.WriteLine($"  {Bytes(g.Size)} each{(g.Sampled ? ", sampled" : "")}:"); foreach (var p in g.Duplicates.Prepend(g.Original)) w.WriteLine($"    {p}"); }
+            foreach (var g in c.GroupList) { w.WriteLine($"  the same file, {Bytes(g.Size)}{(g.Sampled ? ", judged by samples" : "")}:"); foreach (var p in g.Duplicates.Prepend(g.Original)) w.WriteLine($"    {p}"); }
         foreach (var e in c.Errors.Take(o.Verbose ? int.MaxValue : 20)) w.WriteLine($"error: {e}");
         if (!o.Verbose && c.Errors.Count > 20) w.WriteLine($"... {c.Errors.Count - 20} more errors (--verbose)");
-        w.WriteLine($"read {Bytes(c.BytesRead)} in {c.ElapsedSeconds:F1} s");
+        w.WriteLine($"Read {Bytes(c.BytesRead)} in {StatusLine.Time(c.ElapsedSeconds)}.");
     }
 
     private static void Print(DedupReport r, DedupOptions o, TextWriter w)
