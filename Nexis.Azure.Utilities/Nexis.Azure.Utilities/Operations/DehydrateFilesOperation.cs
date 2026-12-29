@@ -67,6 +67,9 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
     // Expiry counted from the clock once, at the start of the pass
     private DateTimeOffset cutoff;
 
+    /// <summary>Files handled at once. Not the processor count: the storage service does the copying, this machine only waits for it.</summary>
+    public int Parallelism = 16;
+
     public record Stats
     {
         public long TotalSize;
@@ -138,9 +141,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
         targetFiles ??= new Dictionary<BlobRelativePath, BlobDataEntry>();
 
+        var step = Stopwatch.StartNew();
         var targetBlobs = await targetBlobContainer.GetBlobsAsync(BlobTraits.Metadata | BlobTraits.Tags, prefix: prefix, cancellationToken: token)
             .Where(b => !b.Name.StartsWith(prefix + "nexis/locks/", StringComparison.Ordinal))
             .OrderBy(b => b.Name).ToListAsync();
+        var listSeconds = Seconds(step);
         var snapshotPolicy = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         // .ghostignore.json at the scan root: one GET per pass.
@@ -157,7 +162,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             Console.WriteLine($"Stats: {stats}");
         });
 
-        await Helpers.ForEachAsync(!SingleThreaded, FilterDirectories(targetBlobs), token, async (blob, token) =>
+        await Helpers.ForEachAsync(SingleThreaded ? 1 : Parallelism, FilterDirectories(targetBlobs), token, async (blob, token) =>
         {
             Stopwatch watch = Stopwatch.StartNew();
             var readTags = blob.Tags().ToImmutableDictionary();
@@ -321,7 +326,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 //};
 
                 snapshotId = null;
-                Timestamp operationTimestamp = Timestamp.Now;
+                Timestamp operationTimestamp = clock().UtcDateTime;
 
                 // active, snapshot and stage blocks
                 // transitioning, stage blocks from snapshot
@@ -501,20 +506,36 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             }
         });
 
+        var fileSeconds = Seconds(step);
+
         // The only snapshots this pass creates are the short-lived staging snapshots of files being ghosted (deleted right
         // away). The full listing with snapshots/versions is only worth its cost when this run made some or saw a stuck transition.
         if (!DryRun && (snapshotsCreated > 0 || transitioningSeen > 0))
         {
             await DeleteOldSnapshotsAsync(targetBlobContainer, prefix, snapshotPolicy);
         }
+        var snapshotSeconds = Seconds(step);
 
         if (!errorKinds.IsEmpty)
         {
             Console.WriteLine("ERRORS ghost: " + string.Join(" ", errorKinds.OrderBy(e => e.Key).Select(e => $"{e.Key}={e.Value}")));
         }
 
-        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock} changed={changed} bytes_committed={bytesCommitted} bytes_ghost={bytesGhost} bytes_ignored={bytesIgnored} bytes_ghosted={bytesGhosted} bytes_hydrated={bytesHydrated}");
-        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, SummaryCounts(stats.BlobCount, ghosted, hydrated, failures, ignored, notBlock, changed, bytesCommitted, bytesGhost, bytesIgnored, bytesGhosted, bytesHydrated));
+        Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock} changed={changed} bytes_committed={bytesCommitted} bytes_ghost={bytesGhost} bytes_ignored={bytesIgnored} bytes_ghosted={bytesGhosted} bytes_hydrated={bytesHydrated} s_list={listSeconds} s_files={fileSeconds} s_snapshots={snapshotSeconds}");
+        var counts = SummaryCounts(stats.BlobCount, ghosted, hydrated, failures, ignored, notBlock, changed, bytesCommitted, bytesGhost, bytesIgnored, bytesGhosted, bytesHydrated);
+        // Where the time went: listing, the files, the listing of snapshots
+        counts["s_list"] = listSeconds;
+        counts["s_files"] = fileSeconds;
+        counts["s_snapshots"] = snapshotSeconds;
+        return new PassResult(failures > 0 || ignoreRules.Error != null ? 1 : 0, counts);
+    }
+
+    /// <summary>Whole seconds since the last call; starts the next step.</summary>
+    private static string Seconds(Stopwatch step)
+    {
+        var s = Math.Round(step.Elapsed.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        step.Restart();
+        return s;
     }
 
     /// <summary>The counts a successful pass writes into the lock blob's metadata. Metadata names must be C# identifiers:
