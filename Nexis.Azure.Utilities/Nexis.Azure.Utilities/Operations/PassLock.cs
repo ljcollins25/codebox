@@ -46,6 +46,16 @@ public sealed class AzureLockStore(BlobClientHolder holder) : ILockStore
     private BlockBlobClient Blob => holder.Blob;
     private TransactionCounter Tx => holder.Tx;
     private BlobLeaseClient? lease;
+    private ServerClock? serverClock;
+
+    /// <summary>The storage server's time: the Date of the first answer about the lock blob (every run starts with one, a refusal has it too),
+    /// carried on by a stopwatch. This machine's clock is never used.</summary>
+    public DateTimeOffset ServerNow => serverClock?.Now ?? throw new InvalidOperationException("no server time: the storage service has not answered yet");
+
+    private void Answered(Response? response)
+    {
+        if (serverClock == null && response?.Headers.Date is { } time) serverClock = new ServerClock(time);
+    }
 
     public async Task<LockState> ReadAsync(CancellationToken token)
     {
@@ -53,10 +63,12 @@ public sealed class AzureLockStore(BlobClientHolder holder) : ILockStore
         {
             Tx.Count("GetProperties");
             var p = await Blob.GetPropertiesAsync(cancellationToken: token);
+            Answered(p.GetRawResponse());
             return new LockState(true, new Dictionary<string, string>(p.Value.Metadata, StringComparer.OrdinalIgnoreCase));
         }
         catch (RequestFailedException e) when (e.Status == 404)
         {
+            Answered(e.GetRawResponse());
             return new LockState(false, new Dictionary<string, string>());
         }
     }
@@ -70,10 +82,12 @@ public sealed class AzureLockStore(BlobClientHolder holder) : ILockStore
                 lease = new BlobLeaseClient(Blob);
                 Tx.Count("AcquireLease");
                 var r = await lease.AcquireAsync(PassLease.Duration, cancellationToken: token);
+                Answered(r.GetRawResponse());
                 return r.Value.LeaseId;
             }
             catch (RequestFailedException e) when (e.Status == 409 && e.ErrorCode == "LeaseAlreadyPresent")
             {
+                Answered(e.GetRawResponse());
                 return null;
             }
             catch (RequestFailedException e) when (e.Status == 404 && attempt == 0)

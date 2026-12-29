@@ -64,10 +64,6 @@ public class KeepAliveTests
         }
 
         public int Writes => Puts.Count + TagWrites.Count;
-
-        /// <summary>The storage server's time (null: unreadable, the pass falls back to its clock).</summary>
-        public DateTimeOffset? ServerNow = KeepAliveTests.Now;
-        public Task<DateTimeOffset?> ServerTimeAsync(CancellationToken token) => Task.FromResult(ServerNow);
     }
 
     private sealed class FakeLockStore : ILockStore
@@ -676,8 +672,8 @@ public class KeepAliveTests
         var store = new FakeGhostStore(
             Ghost("a", null, TimeSpan.FromDays(3) - TimeSpan.FromHours(1)),   // 2 d 23 h by the machine clock, 3 d 1 h by the server's: due
             Ghost("b", null, TimeSpan.FromDays(4)));
-        store.ServerNow = server;
         var (op, _) = Make();
+        op.Clock = () => server;
 
         (await op.RunAsync(store, new FakeLockStore())).Should().Be(0);
 

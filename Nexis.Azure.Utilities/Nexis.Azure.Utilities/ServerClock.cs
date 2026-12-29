@@ -18,10 +18,6 @@ public sealed class ServerClock(DateTimeOffset serverTime, Func<TimeSpan>? elaps
         var watch = Stopwatch.StartNew();
         return () => watch.Elapsed;
     }
-
-    /// <summary>Reads the server's time from the answer to one Get Blob Properties; null when no answer came (then the machine's clock is all there is).</summary>
-    public static async Task<ServerClock?> ReadAsync(global::Azure.Storage.Blobs.Specialized.BlobBaseClient blob, CancellationToken token)
-        => await Helpers.ServerTimeAsync(blob, token) is { } time ? new ServerClock(time) : null;
 }
 
 /// <summary>A time in the past as given on the command line: a date, or how long ago ("20m"). How long ago is counted from the clock given to <see cref="At"/>, not from when it was parsed.</summary>

@@ -56,10 +56,10 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     public const string LockBlobName = "nexis/locks/ghost.lock";
 
-    /// <summary>Unset: the storage server's clock, read when the run starts.</summary>
+    /// <summary>Unset: the storage server's clock.</summary>
     public Func<DateTimeOffset>? Clock;
 
-    private Func<DateTimeOffset> clock = () => DateTimeOffset.UtcNow;
+    private Func<DateTimeOffset> clock = null!;
 
     // Set to zero to force staging of active blobs
     public required PastTime Expiry = PastTime.Parse("1h");
@@ -102,10 +102,8 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         var container = GetTargetContainerAndPrefix(out var lockPrefix);
         var tx = new TransactionCounter();
         var locks = new AzureLockStore(container.GetBlockBlobClient(lockPrefix + LockBlobName), tx);
-        // owner 2026-12-28: every "now" of a run is the storage server's time, carried on by a stopwatch
-        var server = Clock == null ? await ServerClock.ReadAsync(container.GetBlobClient(lockPrefix + LockBlobName), token) : null;
-        if (Clock == null && server == null) Console.WriteLine("dehydrate: the storage server time could not be read; using this machine's clock");
-        clock = Clock ?? (server != null ? () => server.Now : () => DateTimeOffset.UtcNow);
+        // owner 2026-12-28: every "now" of a run is the storage server's time, from the first answer about the lock blob
+        clock = Clock ?? (() => locks.ServerNow);
         var options = new PassOptions { Runner = Runner, OnlyIfStale = OnlyIfStale, Clock = clock, RunLog = DryRun ? null : new AzureRunLog(container, lockPrefix, tx, clock) };
         if (RefreshInterval != null)
         {
