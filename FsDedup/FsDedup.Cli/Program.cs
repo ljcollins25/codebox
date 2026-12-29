@@ -152,20 +152,20 @@ internal static class Cli
     };
 
     private static void Row(TextWriter w, string what, long? files, long bytes, string note = "") =>
-        w.WriteLine($"{what,-16}{(files is { } n ? n.ToString("N0") : ""),12}{Bytes(bytes),12}{(note.Length > 0 ? "   " + note : "")}");
+        w.WriteLine($"{what,-32}{(files is { } n ? n.ToString("N0") : ""),12}{Bytes(bytes),12}{(note.Length > 0 ? "   " + note : "")}");
 
     private static void PrintLinks(LinkReport l, DedupOptions o, TextWriter w)
     {
         PrintCompare(l.Compare, o, w);
         w.WriteLine();
-        w.WriteLine($"{(l.WhatIf ? "PREVIEW of" : "DONE:")} S -> {l.Target}");
-        Row(w, "link", l.Linked, l.LinkedBytes, l.WhatIf ? "content is in T: would be hard-linked" : "content is in T: hard-linked");
-        Row(w, "copy", null, l.LeftToCopyBytes, "the rest, for robocopy (dupes included)");
-        Row(w, "free(T)", null, l.TargetFreeBytes, l.LeftToCopyBytes > l.TargetFreeBytes ? "NOT ENOUGH ROOM" : "");
+        w.WriteLine($"{(l.WhatIf ? "PREVIEW of" : "DONE:")} source -> {l.Target}");
+        Row(w, "  link", l.Linked, l.LinkedBytes, l.WhatIf ? "already in target, would be hard-linked" : "already in target, hard-linked");
+        Row(w, "  copy", null, l.LeftToCopyBytes, "the rest, for robocopy (duplicates included)");
+        Row(w, "  free space on the target", null, l.TargetFreeBytes, l.LeftToCopyBytes > l.TargetFreeBytes ? "NOT ENOUGH ROOM" : "");
         if (l.AlreadyThere > 0) w.WriteLine($"already there: {l.AlreadyThere:N0} files");
         if (l.Different > 0) w.WriteLine($"not equal after all, moved from link to copy: {l.Different:N0} files");
         if (l.StreamsDiffer > 0) w.WriteLine($"extra named streams, moved from link to copy: {l.StreamsDiffer:N0} files");
-        if (l.OtherDate > 0) w.WriteLine($"links that show T's file date instead of S's: {l.OtherDate:N0} files");
+        if (l.OtherDate > 0) w.WriteLine($"links that show the target file's date instead of the source's: {l.OtherDate:N0} files");
         foreach (var e in l.Errors) w.WriteLine($"error: {e}");
         w.WriteLine();
         w.WriteLine(l.WhatIf ? "Next: run this again without --what-if to make the links. Only then run:" : "Next:");
@@ -177,26 +177,24 @@ internal static class Cli
     {
         CompareSide s = c.A, t = c.B;
         long us = s.Files - s.ExtraCopies, ub = s.Bytes - s.ExtraBytes, ut = t.Files - t.ExtraCopies, tb = t.Bytes - t.ExtraBytes;
-        w.WriteLine($"S = {s.Root}"); w.WriteLine($"T = {t.Root}"); w.WriteLine();
-        w.WriteLine($"{"",-16}{"files",12}{"size",12}");
-        Row(w, "S", s.Files, s.Bytes); Row(w, "unique(S)", us, ub); Row(w, "dupes(S)", s.ExtraCopies, s.ExtraBytes, "S - unique(S)");
-        w.WriteLine();
-        Row(w, "T", t.Files, t.Bytes); Row(w, "unique(T)", ut, tb); Row(w, "dupes(T)", t.ExtraCopies, t.ExtraBytes, "T - unique(T)");
-        w.WriteLine();
-        Row(w, "S & T", c.CommonFiles, c.CommonBytes, "in both");
-        Row(w, "S - T", us - c.CommonFiles, ub - c.CommonBytes, "only in S");
-        Row(w, "T - S", ut - c.CommonFiles, tb - c.CommonBytes, "only in T");
-        Row(w, "unique(S | T)", us + ut - c.CommonFiles, c.BytesOnceEach, "everything, once");
-        w.WriteLine("Files are equal when their content is, whatever their names. &, - and | count each content once.");
-        foreach (var (n, x, other) in new[] { ("S", s, "T"), ("T", t, "S") })
+        w.WriteLine($"Source = {s.Root}"); w.WriteLine($"Target = {t.Root}"); w.WriteLine();
+        w.WriteLine($"{"",-32}{"files",12}{"size",12}");
+        w.WriteLine("SOURCE"); Row(w, "  total", s.Files, s.Bytes); Row(w, "  unique", us, ub); Row(w, "  duplicates", s.ExtraCopies, s.ExtraBytes);
+        w.WriteLine("TARGET"); Row(w, "  total", t.Files, t.Bytes); Row(w, "  unique", ut, tb); Row(w, "  duplicates", t.ExtraCopies, t.ExtraBytes);
+        w.WriteLine("BOTH (each content counted once)");
+        Row(w, "  only in source, not in target", us - c.CommonFiles, ub - c.CommonBytes);
+        Row(w, "  only in target, not in source", ut - c.CommonFiles, tb - c.CommonBytes);
+        Row(w, "  in source and target", c.CommonFiles, c.CommonBytes);
+        Row(w, "  total unique", us + ut - c.CommonFiles, c.BytesOnceEach);
+        foreach (var (n, x, other) in new[] { ("SOURCE", s, "in target"), ("TARGET", t, "in source") })
         {
             var folders = x.Folders.Where(f => f.ExtraBytes + f.AlsoOnOtherBytes > 0).ToList(); if (folders.Count == 0) continue;
-            w.WriteLine(); w.WriteLine($"{"size",12}{"in " + other,12}{"dupes",12}   folders of {n}");
-            foreach (var f in folders.Take(o.Verbose ? int.MaxValue : 15)) w.WriteLine($"{Bytes(f.Bytes),12}{Bytes(f.AlsoOnOtherBytes),12}{Bytes(f.ExtraBytes),12}   {f.Folder}");
+            w.WriteLine(); w.WriteLine($"{n} FOLDERS{"",-3}{"size",12}{other,12}{"duplicates",12}");
+            foreach (var f in folders.Take(o.Verbose ? int.MaxValue : 15)) w.WriteLine($"{"",-17}{Bytes(f.Bytes),12}{Bytes(f.AlsoOnOtherBytes),12}{Bytes(f.ExtraBytes),12}   {f.Folder}");
         }
         w.WriteLine();
-        foreach (var (n, x) in new[] { ("S", s), ("T", t) })
-            foreach (var kv in x.Skipped) w.WriteLine($"not in {n}: {kv.Value:N0} {(kv.Key == SkipReason.BelowMinSize ? $"files under {Bytes(o.MinSize)} (--min-size)" : kv.Key)}");
+        foreach (var (n, x) in new[] { ("source", s), ("target", t) })
+            foreach (var kv in x.Skipped) w.WriteLine($"not counted in {n}: {kv.Value:N0} {(kv.Key == SkipReason.BelowMinSize ? $"files under {Bytes(o.MinSize)} (--min-size)" : kv.Key)}");
         if (c.SampledGroups > 0) w.WriteLine($"judged by samples: {Bytes(c.SampledBytes)} of the copies (--full reads them completely)");
         if (o.Verbose)
             foreach (var g in c.GroupList) { w.WriteLine($"equal, {Bytes(g.Size)}{(g.Sampled ? ", by samples" : "")}:"); foreach (var p in g.Duplicates.Prepend(g.Original)) w.WriteLine($"    {p}"); }
