@@ -47,6 +47,9 @@ public class SampleAndCompareTests
         Assert.Equal(300_000L + Big, r.B.AlsoOnOtherBytes);
         Assert.Equal(600_000L + Big, r.A.AlsoOnOtherBytes);
         Assert.Equal(300_000L * 2 + 200_000 + Big, r.BytesOnceEach);
+        Assert.Equal((2L, 300_000L + Big), (r.CommonFiles, r.CommonBytes));
+        // S|T = S&T + (S-T) + (T-S), each content once
+        Assert.Equal(r.BytesOnceEach, r.A.Bytes - r.A.ExtraBytes + r.B.Bytes - r.B.ExtraBytes - r.CommonBytes);
         Assert.Empty(r.Errors);
     }
 

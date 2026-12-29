@@ -27,6 +27,9 @@ public sealed class CompareReport
     public CompareSide B { get; set; } = new();
     /// <summary>Everything on both sides with one copy of each content.</summary>
     public long BytesOnceEach { get; set; }
+    /// <summary>Contents that both sides hold, each counted once.</summary>
+    public long CommonFiles { get; set; }
+    public long CommonBytes { get; set; }
     public long SampledGroups { get; set; }
     public long SampledBytes { get; set; }
     public long BytesRead { get; set; }
@@ -97,6 +100,7 @@ public sealed class Comparer(DedupOptions options, TextWriter? log = null)
                 .Select(g => new FolderShare(g.Key, g.Sum(f => f.Id.Size), g.Where(extra.Contains).Sum(f => f.Id.Size), g.Where(shared.Contains).Sum(f => f.Id.Size)))
                 .OrderByDescending(f => f.ExtraBytes + f.AlsoOnOtherBytes).ThenByDescending(f => f.Bytes).ToList();
         }
+        report.CommonFiles = OnBoth.Count; report.CommonBytes = OnBoth.Sum(m => m.A[0].Id.Size);
         report.BytesOnceEach = report.A.Bytes + report.B.Bytes - duplicated;
         report.BytesRead = progress.BytesHashed;
         if (options.CachePath is not null)
