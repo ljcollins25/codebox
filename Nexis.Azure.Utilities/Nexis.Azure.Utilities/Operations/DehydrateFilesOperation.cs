@@ -118,7 +118,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
     private async Task<PassResult> RunPassAsync(PassLease lease)
     {
-        int ghosted = 0, hydrated = 0, failures = 0, snapshotsCreated = 0, transitioningSeen = 0, ignored = 0, notBlock = 0, changed = 0;
+        int ghosted = 0, hydrated = 0, failures = 0, ignored = 0, notBlock = 0, changed = 0;
         long bytesCommitted = 0, bytesGhost = 0, bytesIgnored = 0, bytesGhosted = 0, bytesHydrated = 0;
         var stats = new Stats();
         BlobContainerClient targetBlobContainer = GetTargetContainerAndPrefix(out var prefix);
@@ -142,10 +142,14 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         targetFiles ??= new Dictionary<BlobRelativePath, BlobDataEntry>();
 
         var step = Stopwatch.StartNew();
-        var targetBlobs = await targetBlobContainer.GetBlobsAsync(BlobTraits.Metadata | BlobTraits.Tags, prefix: prefix, cancellationToken: token)
+        // Snapshots and old versions come in the same listing as the files: no second listing to clean them up
+        var listedBlobs = await targetBlobContainer.GetBlobsAsync(BlobTraits.Metadata | BlobTraits.Tags, BlobStates.Snapshots | BlobStates.Version, prefix: prefix, cancellationToken: token)
             .Where(b => !b.Name.StartsWith(prefix + "nexis/locks/", StringComparison.Ordinal))
             .OrderBy(b => b.Name).ToListAsync();
+        var targetBlobs = listedBlobs.Where(b => !IsSnapshotOrOldVersion(b)).ToList();
+        var snapshots = listedBlobs.Where(IsSnapshotOrOldVersion).ToList();
         var listSeconds = Seconds(step);
+        // Key: a snapshot id, or a blob name to retain all snapshots of that blob
         var snapshotPolicy = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         // .ghostignore.json at the scan root: one GET per pass.
@@ -180,13 +184,14 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
             string operation = "";
             BlobState state = GetBlobState(blob);
-            if (state == BlobState.transitioning) Interlocked.Increment(ref transitioningSeen);
             var logPrefix = $"[{state.ToString().PadRight(15, ' ')}] {GetName(path)}";
             // Retain referenced snapshots for EVERY listed blob, before any early return below (a transitioning blob's data is only in its snapshot)
             if (GhostIgnoreRules.SnapshotToRetain(readTags) is { } retainedSnapshot)
             {
                 snapshotPolicy[retainedSnapshot] = DateTime.MaxValue;
             }
+            // Empty without being a ghost: a snapshot may have the only data
+            if (blob.Properties.ContentLength == 0 && state != BlobState.ghost) snapshotPolicy[path] = DateTime.MaxValue;
 
             // Byte totals over everything the listing returned (ignored prefixes and non-block blobs included); a ghost's committed length is 0, its data size is the ghostd_size tag.
             var listedLength = blob.Properties.ContentLength ?? 0;
@@ -198,6 +203,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             if (candidate == GhostCandidate.IgnoreFile) return;
             if (candidate == GhostCandidate.NotBlock)
             {
+                snapshotPolicy[path] = DateTime.MaxValue;
                 Interlocked.Increment(ref notBlock);
                 Console.WriteLine($"{logPrefix}: skipped, not a block blob");
                 return;
@@ -205,6 +211,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             // Existing ghosts under an ignored prefix (trusted file) keep today's handling; with an untrusted file nothing is ghosted.
             if (ignoreRules.LeaveAlone(candidate, state is BlobState.ghost or BlobState.transitioning))
             {
+                snapshotPolicy[path] = DateTime.MaxValue;
                 Interlocked.Increment(ref ignored);
                 Console.WriteLine($"{logPrefix}: ignored (.ghostignore.json)");
                 return;
@@ -393,7 +400,6 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 {
                     var snapshot = await blobClient.CreateSnapshotAsync(conditions: conditions, cancellationToken: token);
                     snapshotId = snapshot.Value.Snapshot;
-                    Interlocked.Increment(ref snapshotsCreated);
                     isEmphemeralSnapshot = true;
                 }
 
@@ -481,7 +487,6 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     }
                     catch (Exception exception)
                     {
-                        Interlocked.Increment(ref snapshotsCreated); // leftover snapshot: make sure cleanup runs
                         Console.WriteLine($"{logPrefix}: Failed to delete snapshot {operation}:\n{exception.Message}");
                     }
                 }
@@ -491,11 +496,13 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                 // The blob changed after it was listed (a writer touched it): it is in use, so it is left for the next pass.
                 // Not a failure: counting it as one kept every pass from recording last_success while the drive was busy.
                 ex = exception;
+                snapshotPolicy[path] = DateTime.MaxValue;
                 Interlocked.Increment(ref changed);
             }
             catch (Exception exception)
             {
                 ex = exception;
+                snapshotPolicy[path] = DateTime.MaxValue;
                 Interlocked.Increment(ref failures);
                 errorKinds.AddOrUpdate(SummaryConsole.ErrorKind(exception), 1, (_, v) => v + 1);
             }
@@ -508,11 +515,10 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
         var fileSeconds = Seconds(step);
 
-        // The only snapshots this pass creates are the short-lived staging snapshots of files being ghosted (deleted right
-        // away). The full listing with snapshots/versions is only worth its cost when this run made some or saw a stuck transition.
-        if (!DryRun && (snapshotsCreated > 0 || transitioningSeen > 0))
+        // Those in the listing, so left by earlier passes: the staging snapshots of this pass are deleted right away
+        if (!DryRun)
         {
-            await DeleteOldSnapshotsAsync(targetBlobContainer, prefix, snapshotPolicy);
+            await DeleteOldSnapshotsAsync(targetBlobContainer, snapshots, snapshotPolicy);
         }
         var snapshotSeconds = Seconds(step);
 
@@ -523,7 +529,7 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
 
         Console.WriteLine($"SUMMARY ghost: blobs={stats.BlobCount} ghosted={ghosted} hydrated={hydrated} failed={failures} ignored={ignored} not-block={notBlock} changed={changed} bytes_committed={bytesCommitted} bytes_ghost={bytesGhost} bytes_ignored={bytesIgnored} bytes_ghosted={bytesGhosted} bytes_hydrated={bytesHydrated} s_list={listSeconds} s_files={fileSeconds} s_snapshots={snapshotSeconds}");
         var counts = SummaryCounts(stats.BlobCount, ghosted, hydrated, failures, ignored, notBlock, changed, bytesCommitted, bytesGhost, bytesIgnored, bytesGhosted, bytesHydrated);
-        // Where the time went: listing, the files, the listing of snapshots
+        // Where the time went: listing, the files, deleting old snapshots
         counts["s_list"] = listSeconds;
         counts["s_files"] = fileSeconds;
         counts["s_snapshots"] = snapshotSeconds;
@@ -669,11 +675,12 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
         return BlobState.active;
     }
 
-    private async Task DeleteOldSnapshotsAsync(BlobContainerClient container, string? prefix, IReadOnlyDictionary<string, DateTime> snapshotPolicy)
+    /// <summary>False for the blob itself; with versioning on, that is its latest version.</summary>
+    public static bool IsSnapshotOrOldVersion(BlobItem blob)
+        => blob.Snapshot.IsNonEmpty() || (blob.VersionId.IsNonEmpty() && blob.IsLatestVersion != true);
+
+    private async Task DeleteOldSnapshotsAsync(BlobContainerClient container, IReadOnlyList<BlobItem> snapshots, IReadOnlyDictionary<string, DateTime> snapshotPolicy)
     {
-        var snapshots = await container.GetBlobsAsync(BlobTraits.None, BlobStates.Snapshots | BlobStates.Version, prefix: prefix)
-            .Where(b => b.Snapshot.IsNonEmpty() || b.VersionId.IsNonEmpty())
-            .ToListAsync();
         await Helpers.ForEachAsync(!SingleThreaded, snapshots, token, async (blobItem, token) =>
         {
             string result = "Success";
@@ -682,6 +689,11 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
             string operation = "skipped";
             try
             {
+                if (snapshotPolicy.ContainsKey(blobItem.Name))
+                {
+                    operation = "skipped, all snapshots of this blob are retained";
+                    return;
+                }
 
                 if (blobItem.VersionId is { } versionId && !string.IsNullOrEmpty(versionId))
                 {
@@ -711,9 +723,10 @@ public class DehydrateOperation(IConsole Console, CancellationToken token) : Dri
                     }
 
                     // Snapshot policy supercedes this check (namely for ephemeral staging snapshots and snapshots still referenced by base blob)
-                    if (blobItem.Properties.LastModified > cutoff)
+                    // The snapshot id is the time it was made (its last modified time is the blob's, from before the snapshot)
+                    if (DateTimeOffset.Parse(snapshotId, System.Globalization.CultureInfo.InvariantCulture) > cutoff)
                     {
-                        operation = "skipped due to last modified time";
+                        operation = "skipped, too new";
                         return;
                     }
                 }
